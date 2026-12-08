@@ -4,3 +4,7 @@ websocket-client
 pandas
 numpy
 langchain-google-genai
+google-genai
+feedparser
+yfinance
+pandas
