@@ -3,3 +3,4 @@ requests
 websocket-client
 pandas
 numpy
+langchain-google-genai
