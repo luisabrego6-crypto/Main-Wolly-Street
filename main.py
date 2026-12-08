@@ -798,4 +798,203 @@ class LiveBrokerConnector:
               stream=True,
               timeout=(10, 30),
           ) as resp:
-            resp.raise_for_
+            resp.raise_for_status()
+            self.is_streaming = True
+            print(
+                f"[Broker Stream Connected] Subscribed to {clean_symbols}",
+                flush=True,
+            )
+
+            for raw_line in resp.iter_lines(decode_unicode=True):
+              if self._stop_requested:
+                break
+              if not raw_line:
+                continue
+              try:
+                data = json.loads(raw_line)
+                if data.get("type") == "PRICE":
+                  callback_function(data)
+              except json.JSONDecodeError as parse_exc:
+                print(f"[Broker Stream Parse Error] {parse_exc}", flush=True)
+
+        except Exception as exc:
+          self.is_streaming = False
+          if not self._stop_requested:
+            print(
+                f"[Broker Stream Error] {exc} — reconnecting in 5s...",
+                flush=True,
+            )
+            time.sleep(5)
+        finally:
+          self.is_streaming = False
+
+    self._stream_thread = threading.Thread(target=run_stream, daemon=True)
+    self._stream_thread.start()
+
+  def stop_market_data_stream(self) -> None:
+    self._stop_requested = True
+    self.is_streaming = False
+    print("[Broker Stream] Stop requested.", flush=True)
+
+  def execute_order(
+      self,
+      pair: str,
+      side: str,
+      units: float,
+      stop_loss: Optional[float] = None,
+      take_profit: Optional[float] = None,
+  ) -> Dict[str, Any]:
+    instrument = self._normalize_instrument(pair)
+    signed_units = int(round(abs(units)))
+    if signed_units <= 0:
+      raise ValueError("Order units must round to at least 1 unit.")
+
+    side_upper = side.strip().upper()
+    if side_upper in ("SELL", "SHORT"):
+      signed_units = -signed_units
+    elif side_upper not in ("BUY", "LONG"):
+      raise ValueError(
+          f"Invalid side '{side}'. Expected BUY/LONG or SELL/SHORT."
+      )
+
+    decimals = 3 if "JPY" in instrument else 5
+    order_body: Dict[str, Any] = {
+        "type": "MARKET",
+        "instrument": instrument,
+        "units": str(signed_units),
+        "timeInForce": "FOK",
+        "positionFill": "DEFAULT",
+    }
+
+    if stop_loss is not None:
+      order_body["stopLossOnFill"] = {
+          "price": f"{float(stop_loss):.{decimals}f}"
+      }
+    if take_profit is not None:
+      order_body["takeProfitOnFill"] = {
+          "price": f"{float(take_profit):.{decimals}f}"
+      }
+
+    endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/orders"
+    response = self.session.post(
+        endpoint, json={"order": order_body}, timeout=10
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+# ==============================================================================
+# 7. MASTER ORCHESTRATOR & RAILWAY 24/7 WORKER LOOP
+# ==============================================================================
+def is_forex_market_closed() -> bool:
+  now_et = datetime.now(ZoneInfo("America/New_York"))
+  weekday, hour = now_et.weekday(), now_et.hour
+  return (
+      (weekday == 4 and hour >= 17)
+      or (weekday == 5)
+      or (weekday == 6 and hour < 17)
+  )
+
+
+def run_forex_ecosystem(
+    pairs: Optional[List[str]] = None,
+    candidate_rule: Optional[
+        str
+    ] = "Require clear macro context and avoid low-confidence entries.",
+    broker: Optional[LiveBrokerConnector] = None,
+) -> EcosystemMemory:
+  client = get_gemini_client()
+  memory = EcosystemMemory.load()
+
+  portfolio_agent = PortfolioAgent(memory)
+  macro_agent = MacroResearcherAgent()
+  analyst_agent = AnalystAgent(client, memory)
+  risk_agent = RiskManagerAgent(memory)
+  executor_agent = ExecutorAgent(memory, broker=broker)
+  professor_agent = ProfessorAgent(client, memory)
+
+  target_pairs = pairs or ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
+
+  if candidate_rule and candidate_rule not in memory.learned_rules:
+    try:
+      sandbox_out = professor_agent.run_sandbox_and_verify_rule(candidate_rule)
+      print("Professor Sandbox:", json.dumps(sandbox_out["result"]), flush=True)
+    except Exception as exc:
+      professor_agent.record_error("ProfessorAgent.sandbox", str(exc))
+      print(f"Sandbox skipped due to API issue: {exc}", flush=True)
+
+  macro_data = macro_agent.gather_macro_context(target_pairs)
+  prices = macro_data["prices"]
+  snapshot = portfolio_agent.get_snapshot(prices)
+  print("Portfolio:", json.dumps(snapshot), flush=True)
+
+  cycle_decisions = []
+  for pair in target_pairs:
+    spot = prices.get(pair, 1.0)
+    proposal = analyst_agent.analyze(pair, macro_data, snapshot)
+    risk_decision = risk_agent.evaluate(proposal, snapshot, spot)
+    exec_result = executor_agent.execute(proposal, risk_decision)
+    cycle_decisions.append({
+        "pair": pair,
+        "proposal": proposal,
+        "risk": risk_decision,
+        "execution": exec_result,
+    })
+    print(
+        f"{pair}: {proposal['action']} (conf={proposal['confidence']}) ->"
+        f" {exec_result['status']}",
+        flush=True,
+    )
+
+  coaching = professor_agent.coach_cycle({
+      "portfolio": snapshot,
+      "decisions": cycle_decisions,
+  })
+  print("\nProfessor Notes:\n", coaching, flush=True)
+
+  memory.save()
+  return memory
+
+
+if __name__ == "__main__":
+  print("Starting Forex Multi-Agent Worker on Railway...", flush=True)
+
+  # Optional: auto-wire OANDA if keys exist in Railway Variables
+  oanda_key = os.environ.get("OANDA_API_KEY")
+  oanda_account = os.environ.get("OANDA_ACCOUNT_ID")
+  active_broker = None
+  if oanda_key and oanda_account:
+    active_broker = LiveBrokerConnector(
+        api_key=oanda_key,
+        account_id=oanda_account,
+        base_url=os.environ.get(
+            "OANDA_BASE_URL", "[https://api-fxpractice.oanda.com](https://api-fxpractice.oanda.com)"
+        ),
+        stream_url=os.environ.get(
+            "OANDA_STREAM_URL", "[https://stream-fxpractice.oanda.com](https://stream-fxpractice.oanda.com)"
+        ),
+    )
+    print("OANDA broker connector initialized.", flush=True)
+
+  cycle_num = 1
+  while True:
+    try:
+      if is_forex_market_closed():
+        print(
+            "[Market Closed] Weekend pause active. Checking again in 30"
+            " mins...",
+            flush=True,
+        )
+        time.sleep(1800)
+        continue
+
+      print(f"\n--- Live Cycle {cycle_num} ---", flush=True)
+      run_forex_ecosystem(broker=active_broker)
+      cycle_num += 1
+      print(
+          "Cycle finished. Sleeping 15 minutes before next scan...", flush=True
+      )
+      time.sleep(900)
+    except Exception as exc:
+      print(f"[Worker Error] {exc} — retrying in 60 seconds...", flush=True)
+      time.sleep(60)
