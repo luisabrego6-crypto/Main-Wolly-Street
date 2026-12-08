@@ -1,0 +1,5 @@
+groq
+requests
+websocket-client
+pandas
+numpy
