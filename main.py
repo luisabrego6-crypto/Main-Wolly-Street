@@ -35,24 +35,20 @@ from google.genai import types
 import pandas as pd
 import requests
 
-BUILD_TAG = "WALLY-STREET-RAILWAY-V7"
-
-print("=== ENV DEBUG ===", flush=True)
-print("GOOGLE_API_KEY present:", bool(os.getenv("GOOGLE_API_KEY")), flush=True)
-print("GEMINI_API_KEY present:", bool(os.getenv("GEMINI_API_KEY")), flush=True)
-print("Available env keys:", sorted(os.environ.keys()), flush=True)
-print("=================", flush=True)
+BUILD_TAG = "WALLY-STREET-RAILWAY-V8"
 
 
 # ==============================================================================
-# 1. CLIENT & MODEL CONFIGURATION
+# 1. CLIENT & MODEL CONFIGURATION (ACTIVE GEMINI 3.8 + AUTO-DISCOVERY FALLBACK)
 # ==============================================================================
 MODEL_CANDIDATES = [
+    "gemini-3.8-flash",
+    "gemini-3.8-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
 ]
+
+_DISCOVERED_MODELS: Optional[List[str]] = None
 
 
 def utc_now() -> str:
@@ -100,6 +96,35 @@ def get_gemini_client() -> genai.Client:
   )
 
 
+def _get_active_model_list(client: genai.Client) -> List[str]:
+  """Combines preferred models with live models enabled on this API key."""
+  global _DISCOVERED_MODELS
+  if _DISCOVERED_MODELS is not None:
+    return _DISCOVERED_MODELS
+
+  candidates = list(MODEL_CANDIDATES)
+  try:
+    for m in client.models.list():
+      name = getattr(m, "name", "") or ""
+      short_name = name.replace("models/", "").strip()
+      actions = getattr(m, "supported_actions", []) or []
+      if (
+          "gemini" in short_name
+          and "generateContent" in actions
+          and "embedding" not in short_name
+          and "image" not in short_name
+          and "tts" not in short_name
+          and short_name not in candidates
+      ):
+        candidates.append(short_name)
+  except Exception as exc:
+    print(f"[Model Discovery Note] {exc}", flush=True)
+
+  _DISCOVERED_MODELS = candidates
+  print(f"[Models Active] {candidates[:6]}", flush=True)
+  return candidates
+
+
 def generate_with_fallback(
     client: genai.Client,
     prompt: str,
@@ -113,7 +138,7 @@ def generate_with_fallback(
       response_mime_type="application/json" if response_json else "text/plain",
   )
   last_error: Optional[Exception] = None
-  for model_name in MODEL_CANDIDATES:
+  for model_name in _get_active_model_list(client):
     try:
       response = client.models.generate_content(
           model=model_name,
