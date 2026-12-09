@@ -6,17 +6,35 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Coroutine, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-import feedparser
+try:
+  import feedparser
+except ModuleNotFoundError:
+  print("[Startup] feedparser not found — installing now...", flush=True)
+  subprocess.check_call(
+      [sys.executable, "-m", "pip", "install", "-q", "feedparser"]
+  )
+  import feedparser
+
+try:
+  import yfinance as yf
+except ModuleNotFoundError:
+  print("[Startup] yfinance not found — installing now...", flush=True)
+  subprocess.check_call(
+      [sys.executable, "-m", "pip", "install", "-q", "yfinance"]
+  )
+  import yfinance as yf
+
 from google import genai
 from google.genai import types
 import pandas as pd
 import requests
-import yfinance as yf
 
 
 # ==============================================================================
@@ -959,7 +977,6 @@ def run_forex_ecosystem(
 if __name__ == "__main__":
   print("Starting Forex Multi-Agent Worker on Railway...", flush=True)
 
-  # Optional: auto-wire OANDA if keys exist in Railway Variables
   oanda_key = os.environ.get("OANDA_API_KEY")
   oanda_account = os.environ.get("OANDA_ACCOUNT_ID")
   active_broker = None
