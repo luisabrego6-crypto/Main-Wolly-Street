@@ -6,30 +6,22 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import os
-import subprocess
-import sys
 import threading
 import time
 from typing import Any, Callable, Coroutine, Dict, List, Optional
+import urllib.request
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 try:
   import feedparser
 except ModuleNotFoundError:
-  print("[Startup] feedparser not found — installing now...", flush=True)
-  subprocess.check_call(
-      [sys.executable, "-m", "pip", "install", "-q", "feedparser"]
-  )
-  import feedparser
+  feedparser = None
 
 try:
   import yfinance as yf
 except ModuleNotFoundError:
-  print("[Startup] yfinance not found — installing now...", flush=True)
-  subprocess.check_call(
-      [sys.executable, "-m", "pip", "install", "-q", "yfinance"]
-  )
-  import yfinance as yf
+  yf = None
 
 from google import genai
 from google.genai import types
@@ -384,14 +376,15 @@ class MacroResearcherAgent:
     }
 
     for pair in pairs:
-      try:
-        ticker = yf.Ticker(pair)
-        hist = ticker.history(period="1d", interval="15m")
-        if hist is not None and not hist.empty:
-          prices[pair] = round(float(hist["Close"].iloc[-1]), 5)
-          continue
-      except Exception:
-        pass
+      if yf is not None:
+        try:
+          ticker = yf.Ticker(pair)
+          hist = ticker.history(period="1d", interval="15m")
+          if hist is not None and not hist.empty:
+            prices[pair] = round(float(hist["Close"].iloc[-1]), 5)
+            continue
+        except Exception:
+          pass
       prices[pair] = fallback_rates.get(pair, 1.0)
 
     return prices
@@ -402,13 +395,31 @@ class MacroResearcherAgent:
     source, url = name_url
     items: List[Dict[str, str]] = []
     try:
-      parsed = feedparser.parse(url)
-      for entry in parsed.entries[:2]:
-        items.append({
-            "source": source,
-            "title": getattr(entry, "title", "Untitled").strip(),
-            "published": getattr(entry, "published", ""),
-        })
+      if feedparser is not None:
+        parsed = feedparser.parse(url)
+        for entry in parsed.entries[:2]:
+          items.append({
+              "source": source,
+              "title": getattr(entry, "title", "Untitled").strip(),
+              "published": getattr(entry, "published", ""),
+          })
+      else:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+          root = ET.fromstring(resp.read())
+        for item in root.findall(".//item")[:2]:
+          title_el = item.find("title")
+          pub_el = item.find("pubDate")
+          if title_el is not None and title_el.text:
+            items.append({
+                "source": source,
+                "title": title_el.text.strip(),
+                "published": (
+                    pub_el.text.strip()
+                    if pub_el is not None and pub_el.text
+                    else ""
+                ),
+            })
     except Exception:
       pass
     return items
