@@ -8,6 +8,7 @@ import random
 import signal
 import statistics
 import tempfile
+import threading
 import time
 from typing import Any, Dict, Final, List, Optional, Tuple
 import urllib.request
@@ -34,9 +35,10 @@ from google.genai import types
 import pandas as pd
 import requests
 
-BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V12-INSTITUTIONAL"
+BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V12-SHUTDOWN-FIX"
 FAST_MONITOR_INTERVAL_SEC: Final[int] = 60
 FULL_DEBATE_INTERVAL_SEC: Final[int] = 900
+SHUTDOWN_EVENT = threading.Event()
 
 
 # ==============================================================================
@@ -72,6 +74,15 @@ def _clean_secret(val: Optional[str]) -> str:
   if not val:
     return ""
   return val.strip().strip('"').strip("'").strip()
+
+
+def _interruptible_sleep(seconds: float) -> None:
+  deadline = time.monotonic() + max(0.0, seconds)
+  while not SHUTDOWN_EVENT.is_set():
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      break
+    SHUTDOWN_EVENT.wait(timeout=min(1.0, remaining))
 
 
 class GeminiKeyRotator:
@@ -215,8 +226,12 @@ def generate_with_fallback(
   last_error: Optional[Exception] = None
 
   for model_name in models:
+    if SHUTDOWN_EVENT.is_set():
+      raise RuntimeError("Shutdown requested during model generation.")
     rotated_clients = rotator.iter_clients_round_robin()
     for key_label, client in rotated_clients:
+      if SHUTDOWN_EVENT.is_set():
+        raise RuntimeError("Shutdown requested during model generation.")
       try:
         response = client.models.generate_content(
             model=model_name,
@@ -234,7 +249,7 @@ def generate_with_fallback(
               " to next key...",
               flush=True,
           )
-          time.sleep(0.5)
+          _interruptible_sleep(0.5)
           continue
         if (
             "404" in err_str
@@ -477,6 +492,13 @@ class DecentralizedStateStore:
         pass
     return {"restarts_24h": 0, "emergency_flattens": 0, "status": "HEALTHY"}
 
+  def close_connections(self) -> None:
+    if self.client is not None:
+      try:
+        self.client.close()
+      except Exception:
+        pass
+
 
 # ==============================================================================
 # 4. PORTFOLIO, RISK-ADJUSTED METRICS & RULE-TRACKED MEMORY MODELS
@@ -660,7 +682,9 @@ class RiskAdjustedMetricsEngine:
         if gross_loss > 0
         else (round(gross_profit, 2) if gross_profit > 0 else 0.0)
     )
-    expectancy_usd = round(sum(pnls) / total_trades, 2) if total_trades > 0 else 0.0
+    expectancy_usd = (
+        round(sum(pnls) / total_trades, 2) if total_trades > 0 else 0.0
+    )
 
     daily_rets = [
         float(d["return_pct"]) / 100.0
@@ -729,13 +753,11 @@ class SessionAndBlackoutGuard:
     now_utc = datetime.now(timezone.utc)
     now_et = now_utc.astimezone(ZoneInfo("America/New_York"))
 
-    # Daily broker rollover spread spike: 16:55 to 17:15 ET
     if (now_et.hour == 16 and now_et.minute >= 55) or (
         now_et.hour == 17 and now_et.minute <= 15
     ):
       return False, "Daily FX rollover liquidity window (16:55-17:15 ET)."
 
-    # Friday afternoon wind-down before weekend gap: after 15:30 ET
     if now_et.weekday() == 4 and (
         now_et.hour > 15 or (now_et.hour == 15 and now_et.minute >= 30)
     ):
@@ -1240,6 +1262,12 @@ class LiveBrokerConnector:
     self.failed_orders_count = 0
     self.slippage_samples_pips: List[float] = []
 
+  def close_session(self) -> None:
+    try:
+      self.session.close()
+    except Exception:
+      pass
+
   def _normalize_instrument(self, pair: str) -> str:
     cleaned = pair.strip().upper().replace("=X", "").replace("/", "_")
     if "_" not in cleaned and len(cleaned) == 6:
@@ -1251,6 +1279,8 @@ class LiveBrokerConnector:
   ) -> requests.Response:
     last_exc: Optional[Exception] = None
     for attempt in range(retries):
+      if SHUTDOWN_EVENT.is_set() and method.upper() == "GET":
+        raise RuntimeError("Shutdown in progress; skipping non-essential GET.")
       try:
         resp = self.session.request(method, url, **kwargs)
         if resp.status_code in (429, 500, 502, 503, 504):
@@ -1261,21 +1291,20 @@ class LiveBrokerConnector:
         return resp
       except Exception as exc:
         last_exc = exc
-        if attempt < retries - 1:
-          time.sleep(0.5 * (2**attempt))
+        if attempt < retries - 1 and not SHUTDOWN_EVENT.is_set():
+          _interruptible_sleep(0.5 * (2**attempt))
           continue
         raise last_exc
     raise RuntimeError(f"Request failed after retries: {last_exc}")
 
   def get_account_summary_and_positions(self) -> Dict[str, Any]:
-    """Fetches OANDA broker-truth balance, equity, margin, financing, and open positions."""
     summary_url = f"{self.base_url}/v3/accounts/{self.account_id}/summary"
     pos_url = f"{self.base_url}/v3/accounts/{self.account_id}/openPositions"
 
-    s_resp = self._request_with_retry("GET", summary_url, timeout=8)
+    s_resp = self._request_with_retry("GET", summary_url, timeout=6)
     acct = s_resp.json().get("account", {})
 
-    p_resp = self._request_with_retry("GET", pos_url, timeout=8)
+    p_resp = self._request_with_retry("GET", pos_url, timeout=6)
     raw_positions = p_resp.json().get("positions", [])
 
     open_map: Dict[str, Dict[str, Any]] = {}
@@ -1311,7 +1340,6 @@ class LiveBrokerConnector:
   def get_candles_df(
       self, pair: str, granularity: str = "H1", count: int = 80
   ) -> Optional[pd.DataFrame]:
-    """Pulls historical OHLC candles directly from OANDA v20 candles endpoint."""
     instrument = self._normalize_instrument(pair)
     url = f"{self.base_url}/v3/instruments/{instrument}/candles"
     params = {
@@ -1321,7 +1349,7 @@ class LiveBrokerConnector:
         "dailyAlignment": 17,
         "alignmentTimezone": "America/New_York",
     }
-    resp = self._request_with_retry("GET", url, params=params, timeout=8)
+    resp = self._request_with_retry("GET", url, params=params, timeout=6)
     candles = resp.json().get("candles", [])
     rows = []
     for c in candles:
@@ -1341,12 +1369,11 @@ class LiveBrokerConnector:
     return pd.DataFrame(rows)
 
   def get_live_quotes(self, pairs: List[str]) -> Dict[str, Dict[str, float]]:
-    """Fetches real-time OANDA bid, ask, mid, and spread_pips for all target pairs."""
     inst_to_pair = {self._normalize_instrument(p): p for p in pairs}
     instruments_csv = ",".join(inst_to_pair.keys())
     endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/pricing"
     resp = self._request_with_retry(
-        "GET", endpoint, params={"instruments": instruments_csv}, timeout=8
+        "GET", endpoint, params={"instruments": instruments_csv}, timeout=6
     )
 
     quotes: Dict[str, Dict[str, float]] = {}
@@ -1412,7 +1439,7 @@ class LiveBrokerConnector:
     endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/orders"
     try:
       resp = self._request_with_retry(
-          "POST", endpoint, retries=2, json={"order": order_body}, timeout=10
+          "POST", endpoint, retries=2, json={"order": order_body}, timeout=8
       )
       self.last_order_latency_ms = round((time.time() - t0) * 1000, 1)
       return resp.json()
@@ -1423,13 +1450,13 @@ class LiveBrokerConnector:
   def close_instrument_position(
       self, pair: str, units_to_close: Optional[int] = None
   ) -> Dict[str, Any]:
-    """Closes all or a partial unit count on OANDA so partial scale-outs sync with broker."""
     instrument = self._normalize_instrument(pair)
     endpoint = (
         f"{self.base_url}/v3/accounts/{self.account_id}/positions/{instrument}/close"
     )
     open_endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/openPositions"
-    open_resp = self._request_with_retry("GET", open_endpoint, timeout=10)
+    open_resp = self.session.get(open_endpoint, timeout=6)
+    open_resp.raise_for_status()
     close_body: Dict[str, str] = {}
     unit_arg = str(abs(int(units_to_close))) if units_to_close else "ALL"
 
@@ -1444,14 +1471,14 @@ class LiveBrokerConnector:
     if not close_body:
       return {"status": "NO_OPEN_POSITION", "instrument": instrument}
 
-    resp = self._request_with_retry(
-        "PUT", endpoint, retries=2, json=close_body, timeout=10
-    )
+    resp = self.session.put(endpoint, json=close_body, timeout=6)
+    resp.raise_for_status()
     return resp.json()
 
   def close_all_positions(self) -> List[Dict[str, Any]]:
     endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/openPositions"
-    resp = self._request_with_retry("GET", endpoint, timeout=10)
+    resp = self.session.get(endpoint, timeout=5)
+    resp.raise_for_status()
     results = []
     for pos in resp.json().get("positions", []):
       inst = pos.get("instrument")
@@ -1470,8 +1497,7 @@ def reconcile_with_oanda_ledger(
     live_prices: Dict[str, float],
     is_shadow: bool = False,
 ) -> None:
-  """Syncs cash, equity, margin, and closes ghost positions if OANDA server SL/TP triggered."""
-  if is_shadow or broker is None:
+  if is_shadow or broker is None or SHUTDOWN_EVENT.is_set():
     return
   try:
     acct = broker.get_account_summary_and_positions()
@@ -1554,6 +1580,8 @@ class ResearcherAgent:
   def _fetch_single_feed(
       self, name_url: Tuple[str, str]
   ) -> List[Dict[str, str]]:
+    if SHUTDOWN_EVENT.is_set():
+      return []
     source, url = name_url
     items: List[Dict[str, str]] = []
     try:
@@ -1567,7 +1595,7 @@ class ResearcherAgent:
           })
       else:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
           root = ET.fromstring(resp.read())
         for item in root.findall(".//item")[:2]:
           title_el = item.find("title")
@@ -2832,7 +2860,7 @@ class DiscordEODReporter:
               "username": "Main-Wolly-Street EOD",
               "embeds": [summary_embed, recommendations_embed],
           },
-          timeout=10,
+          timeout=8,
       )
       resp.raise_for_status()
       memory.portfolio.last_discord_report_date = session_date
@@ -2897,11 +2925,13 @@ def run_agent_graph_cycle(
   memory.save(store, stage="POST_TRADE_MGMT")
 
   shock = market_state.get("shock_filter", {})
-  if shock.get("pause_execution"):
-    print(
-        f"[{tag} ShockFilter PAUSED] {shock.get('reason')} — skipping new entries.",
-        flush=True,
-    )
+  if shock.get("pause_execution") or SHUTDOWN_EVENT.is_set():
+    if shock.get("pause_execution"):
+      print(
+          f"[{tag} ShockFilter PAUSED] {shock.get('reason')} — skipping new"
+          " entries.",
+          flush=True,
+      )
     memory.save(store, stage="SHOCK_PAUSED")
     return memory
 
@@ -2915,6 +2945,8 @@ def run_agent_graph_cycle(
   )
 
   for pair in pairs:
+    if SHUTDOWN_EVENT.is_set():
+      break
     snapshot = pm_agent.get_snapshot(market_state["prices"], quotes=quotes)
     if not is_shadow:
       store.publish_heartbeat(
@@ -2973,7 +3005,7 @@ def run_agent_graph_cycle(
     memory.save(store, stage=f"POST_{pair}")
 
   now_et = datetime.now(ZoneInfo("America/New_York"))
-  if now_et.hour == 16 and now_et.minute >= 45:
+  if not SHUTDOWN_EVENT.is_set() and now_et.hour == 16 and now_et.minute >= 45:
     eod_review = professor_agent.run_eod_evaluation()
     if not is_shadow:
       final_snap = pm_agent.get_snapshot(market_state["prices"], quotes=quotes)
@@ -3004,7 +3036,8 @@ def monitor_open_positions_fast(
     broker: Optional[LiveBrokerConnector] = None,
     is_shadow: bool = False,
 ) -> int:
-  """60-second tick that syncs OANDA ledger, polls quotes, and manages trailing stops."""
+  if SHUTDOWN_EVENT.is_set():
+    return 0
   tag = "SHADOW" if is_shadow else "LIVE"
   memory = EcosystemMemory.load(store)
   if not memory.portfolio.positions:
@@ -3020,3 +3053,239 @@ def monitor_open_positions_fast(
         live_prices[p] = q["mid"]
     except Exception as exc:
       print(f"[{tag} FastMonitor Quote Warning] {exc}", flush=True)
+  elif yf is not None:
+    for pos in memory.portfolio.positions:
+      pair = pos["pair"]
+      try:
+        hist = yf.Ticker(pair).history(period="1d", interval="1m")
+        if hist is not None and not hist.empty:
+          px = round(float(hist["Close"].iloc[-1]), 5)
+          live_prices[pair] = px
+          quotes[pair] = {"bid": px, "ask": px, "mid": px, "spread_pips": 0.0}
+      except Exception:
+        pass
+
+  attribution = AlphaAttributionEngine(memory)
+  reconcile_with_oanda_ledger(
+      memory, attribution, broker, live_prices, is_shadow=is_shadow
+  )
+  trade_mgr = DynamicTradeManager(
+      memory, attribution, broker=broker, is_shadow=is_shadow
+  )
+  events = trade_mgr.manage_open_positions(
+      live_prices, last_regimes, quotes=quotes
+  )
+  if events:
+    print(f"[{tag} FastTradeMgr] Events: {json.dumps(events)}", flush=True)
+  memory.save(store, stage="FAST_POSITION_MONITOR")
+  return len(memory.portfolio.positions)
+
+
+def is_forex_market_closed() -> bool:
+  now_et = datetime.now(ZoneInfo("America/New_York"))
+  weekday, hour = now_et.weekday(), now_et.hour
+  return (
+      (weekday == 4 and hour >= 17)
+      or (weekday == 5)
+      or (weekday == 6 and hour < 17)
+  )
+
+
+def _register_shutdown_handler(
+    broker: Optional[LiveBrokerConnector],
+    live_store: DecentralizedStateStore,
+    shadow_store: DecentralizedStateStore,
+) -> None:
+  def _handle_signal(signum, frame):
+    if SHUTDOWN_EVENT.is_set():
+      return
+    SHUTDOWN_EVENT.set()
+    print(
+        f"[Shutdown] Signal {signum} received — flushing state and exiting"
+        " cleanly...",
+        flush=True,
+    )
+    try:
+      live_store.publish_heartbeat(
+          liveness=False, readiness=False, cycle_stage="SHUTTING_DOWN"
+      )
+    except Exception:
+      pass
+    if (
+        broker is not None
+        and os.environ.get("FLATTEN_ON_SHUTDOWN", "false").lower() == "true"
+    ):
+      try:
+        broker.close_all_positions()
+      except Exception as exc:
+        print(f"[Shutdown Flatten Warning] {exc}", flush=True)
+    if broker is not None:
+      broker.close_session()
+    live_store.close_connections()
+    shadow_store.close_connections()
+
+  signal.signal(signal.SIGTERM, _handle_signal)
+  signal.signal(signal.SIGINT, _handle_signal)
+
+
+if __name__ == "__main__":
+  print(
+      f"[{BUILD_TAG}] Booting Main-Wolly-Street Multi-Agent FX Engine..."
+      f" (redis={redis is not None}, feedparser={feedparser is not None},"
+      f" yfinance={yf is not None})",
+      flush=True,
+  )
+
+  live_store = DecentralizedStateStore(namespace="live", fallback_file=MEMORY_FILE)
+  shadow_store = DecentralizedStateStore(
+      namespace="shadow", fallback_file=SHADOW_MEMORY_FILE
+  )
+
+  oanda_key = _clean_secret(os.environ.get("OANDA_API_KEY"))
+  oanda_account = _clean_secret(os.environ.get("OANDA_ACCOUNT_ID"))
+  active_broker = None
+  if oanda_key and oanda_account:
+    active_broker = LiveBrokerConnector(
+        api_key=oanda_key,
+        account_id=oanda_account,
+        base_url=_clean_secret(os.environ.get("OANDA_BASE_URL"))
+        or "[https://api-fxpractice.oanda.com](https://api-fxpractice.oanda.com)",
+    )
+    print("[Broker] Live OANDA v20 connector active.", flush=True)
+
+  _register_shutdown_handler(active_broker, live_store, shadow_store)
+  key_rotator = get_gemini_rotator()
+  target_pairs = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
+  cycle_num = 1
+
+  while not SHUTDOWN_EVENT.is_set():
+    try:
+      live_store.publish_heartbeat(
+          liveness=True,
+          readiness=True,
+          cycle_stage="LOOP_TICK",
+          max_expected_delay_sec=300,
+      )
+
+      if is_forex_market_closed():
+        print(
+            "[Market Closed] Weekend pause active. Sleeping 30m...", flush=True
+        )
+        live_store.publish_heartbeat(
+            liveness=True,
+            readiness=True,
+            cycle_stage="WEEKEND_SLEEP",
+            max_expected_delay_sec=1920,
+        )
+        _interruptible_sleep(1800)
+        continue
+
+      print(f"\n================ CYCLE {cycle_num} ================", flush=True)
+      researcher = ResearcherAgent(
+          RegimeClassificationModule(),
+          ExogenousNewsSentimentEngine(key_rotator),
+          broker=active_broker,
+      )
+
+      live_store.publish_heartbeat(
+          liveness=True,
+          readiness=True,
+          cycle_stage="RESEARCHING",
+          max_expected_delay_sec=300,
+      )
+      shared_market_state = researcher.gather_market_state(target_pairs)
+      if SHUTDOWN_EVENT.is_set():
+        break
+
+      shadow_mem = run_agent_graph_cycle(
+          rotator=key_rotator,
+          store=shadow_store,
+          market_state=shared_market_state,
+          pairs=target_pairs,
+          broker=None,
+          is_shadow=True,
+      )
+      if SHUTDOWN_EVENT.is_set():
+        break
+
+      live_mem = run_agent_graph_cycle(
+          rotator=key_rotator,
+          store=live_store,
+          market_state=shared_market_state,
+          pairs=target_pairs,
+          broker=active_broker,
+          is_shadow=False,
+          shadow_equity_ref=shadow_mem.portfolio.equity_usd,
+      )
+      if SHUTDOWN_EVENT.is_set():
+        break
+
+      print(
+          f"[Benchmark] Live Equity=${live_mem.portfolio.equity_usd} vs"
+          f" Shadow Control Equity=${shadow_mem.portfolio.equity_usd}",
+          flush=True,
+      )
+
+      elapsed = 0
+      while elapsed < FULL_DEBATE_INTERVAL_SEC and not SHUTDOWN_EVENT.is_set():
+        if is_forex_market_closed():
+          break
+
+        live_open = len(live_mem.portfolio.positions)
+        shadow_open = len(shadow_mem.portfolio.positions)
+        has_open = (live_open + shadow_open) > 0
+        sleep_step = (
+            FAST_MONITOR_INTERVAL_SEC if has_open else FULL_DEBATE_INTERVAL_SEC
+        )
+
+        live_store.publish_heartbeat(
+            liveness=True,
+            readiness=True,
+            cycle_stage="FAST_MONITOR_SLEEP" if has_open else "SLEEPING",
+            open_positions_count=live_open,
+            max_expected_delay_sec=sleep_step + 120,
+        )
+        _interruptible_sleep(sleep_step)
+        elapsed += sleep_step
+
+        if (
+            not SHUTDOWN_EVENT.is_set()
+            and elapsed < FULL_DEBATE_INTERVAL_SEC
+            and has_open
+        ):
+          if live_open > 0:
+            monitor_open_positions_fast(
+                store=live_store,
+                pairs=target_pairs,
+                last_regimes=shared_market_state["regimes"],
+                last_prices=shared_market_state["prices"],
+                broker=active_broker,
+                is_shadow=False,
+            )
+            live_mem = EcosystemMemory.load(live_store)
+          if shadow_open > 0:
+            monitor_open_positions_fast(
+                store=shadow_store,
+                pairs=target_pairs,
+                last_regimes=shared_market_state["regimes"],
+                last_prices=shared_market_state["prices"],
+                broker=active_broker,
+                is_shadow=True,
+            )
+            shadow_mem = EcosystemMemory.load(shadow_store)
+
+      cycle_num += 1
+
+    except Exception as exc:
+      if SHUTDOWN_EVENT.is_set():
+        break
+      live_store.publish_heartbeat(
+          liveness=True,
+          readiness=False,
+          cycle_stage="ERROR_RECOVERY",
+          max_expected_delay_sec=180,
+      )
+      print(f"[Worker Error] {exc} — retrying in 60s...", flush=True)
+      _interruptible_sleep(60)
+
+  print("[Shutdown] main.py exited cleanly.", flush=True)
