@@ -40,14 +40,19 @@ FULL_DEBATE_INTERVAL_SEC: Final[int] = 900
 
 
 # ==============================================================================
-# 1. MULTI-KEY CLIENT POOL & MODEL CONFIGURATION (429/503 KEY ROTATION)
+# 1. MULTI-KEY CLIENT POOL & GEMINI 4 MODEL CONFIGURATION (429/503 KEY ROTATION)
 # ==============================================================================
 MODEL_CANDIDATES: Final[List[str]] = [
     "gemini-4-carbon",
     "gemini-4-neon",
     "gemini-4-hydrogen",
-    "gemini-3.8-flash",
 ]
+
+ALLOWED_GEMINI_4_MODELS: Final[Tuple[str, ...]] = (
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+)
 
 _DISCOVERED_MODELS: Optional[List[str]] = None
 
@@ -152,32 +157,30 @@ def get_gemini_rotator() -> GeminiKeyRotator:
 
 
 def _get_active_model_list(rotator: GeminiKeyRotator) -> List[str]:
+  """Verifies active Gemini 4 models against the API while strictly excluding deprecated/older models."""
   global _DISCOVERED_MODELS
   if _DISCOVERED_MODELS is not None:
     return _DISCOVERED_MODELS
 
-  candidates = list(MODEL_CANDIDATES)
+  available_on_api = set()
   try:
     for m in rotator.primary_client.models.list():
       name = getattr(m, "name", "") or ""
       short_name = name.replace("models/", "").strip()
       actions = getattr(m, "supported_actions", []) or []
-      if (
-          "gemini" in short_name
-          and "generateContent" in actions
-          and "embedding" not in short_name
-          and "image" not in short_name
-          and "tts" not in short_name
-          and "live" not in short_name
-          and short_name not in candidates
-      ):
-        candidates.append(short_name)
+      if short_name in ALLOWED_GEMINI_4_MODELS and "generateContent" in actions:
+        available_on_api.add(short_name)
   except Exception as exc:
     print(f"[Model Discovery Note] {exc}", flush=True)
 
-  _DISCOVERED_MODELS = candidates
-  print(f"[Models Active] {candidates[:6]}", flush=True)
-  return candidates
+  if available_on_api:
+    active = [m for m in MODEL_CANDIDATES if m in available_on_api]
+  else:
+    active = list(MODEL_CANDIDATES)
+
+  _DISCOVERED_MODELS = active
+  print(f"[Models Active - Gemini 4 Only] {active}", flush=True)
+  return active
 
 
 def _is_rate_or_transient_error(exc: Exception) -> bool:
@@ -233,10 +236,15 @@ def generate_with_fallback(
           )
           time.sleep(0.5)
           continue
-        if "404" in err_str or "NOT_FOUND" in err_str.upper():
+        if (
+            "404" in err_str
+            or "NOT_FOUND" in err_str.upper()
+            or "PERMISSION_DENIED" in err_str.upper()
+            or "403" in err_str
+        ):
           print(
-              f"[Model Skip] {model_name} unavailable ({exc}) — trying next"
-              " model...",
+              f"[Model Skip] {model_name} unavailable on {key_label} ({exc}) —"
+              " stepping to next Gemini 4 model...",
               flush=True,
           )
           break
@@ -247,7 +255,7 @@ def generate_with_fallback(
         continue
 
   raise RuntimeError(
-      f"All Gemini keys and model attempts failed. Last error: {last_error}"
+      f"All Gemini 4 keys and model attempts failed. Last error: {last_error}"
   )
 
 
@@ -388,7 +396,9 @@ class DecentralizedStateStore:
 
   def _atomic_write_json(self, path: str, data: Dict[str, Any]) -> None:
     directory = os.path.dirname(os.path.abspath(path)) or "."
-    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp_wally_", suffix=".json")
+    fd, tmp_path = tempfile.mkstemp(
+        dir=directory, prefix=".tmp_wally_", suffix=".json"
+    )
     try:
       with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
         json.dump(data, tmp_f, indent=2)
@@ -731,7 +741,6 @@ class SessionAndBlackoutGuard:
     ):
       return False, "Friday pre-weekend gap wind-down (after 15:30 ET)."
 
-    # Optional scheduled Tier-1 economic calendar timestamps (ISO UTC list in env)
     raw_events = _clean_secret(os.environ.get("ECONOMIC_BLACKOUT_UTC"))
     if raw_events:
       for item in raw_events.split(","):
@@ -751,7 +760,6 @@ class SessionAndBlackoutGuard:
         except Exception:
           continue
 
-    # Tag current liquidity session for Analyst context
     hour_et = now_et.hour
     if 8 <= hour_et < 12:
       session_name = "LONDON_NY_OVERLAP_PEAK"
@@ -949,12 +957,13 @@ class MonteCarloSimulator:
     self.num_paths = num_paths
     self.horizon_bars = horizon_bars
 
-  def _student_t_shock(self, rng: random.Random, sigma: float, df: float = 4.0) -> float:
+  def _student_t_shock(
+      self, rng: random.Random, sigma: float, df: float = 4.0
+  ) -> float:
     """Generates fat-tailed Student-t return shock normalized to target standard deviation."""
     z = rng.gauss(0.0, 1.0)
     chi2 = sum(rng.gauss(0.0, 1.0) ** 2 for _ in range(int(df)))
     t_val = z / math.sqrt(max(chi2 / df, 1e-6))
-    # Normalize variance of Student-t (df / (df - 2)) to 1.0
     norm_factor = math.sqrt((df - 2.0) / df) if df > 2.0 else 1.0
     return t_val * norm_factor * sigma
 
@@ -1038,7 +1047,6 @@ class AlphaAttributionEngine:
     attribution = position.get("agent_attribution", {})
     regime = str(position.get("regime_at_entry", "UNKNOWN"))
 
-    # Update regime-level statistical edge ledger
     r_stat = self.memory.regime_stats.setdefault(
         regime,
         {"trades": 0, "wins": 0, "losses": 0, "total_pnl": 0.0, "pnls": []},
@@ -1055,7 +1063,6 @@ class AlphaAttributionEngine:
     pnls_list.append(round(total_trade_pnl, 2))
     r_stat["pnls"] = pnls_list[-50:]
 
-    # Update per-rule post-adoption performance ledger for A/B rule pruning
     for rule_text in position.get("active_rule_ids", []):
       rl = self.memory.rule_ledger.setdefault(
           rule_text, {"trades": 0, "wins": 0, "total_pnl": 0.0}
@@ -1063,7 +1070,9 @@ class AlphaAttributionEngine:
       rl["trades"] = int(rl.get("trades", 0)) + 1
       if total_trade_pnl > 0:
         rl["wins"] = int(rl.get("wins", 0)) + 1
-      rl["total_pnl"] = round(float(rl.get("total_pnl", 0.0)) + total_trade_pnl, 2)
+      rl["total_pnl"] = round(
+          float(rl.get("total_pnl", 0.0)) + total_trade_pnl, 2
+      )
 
     record = {
         "timestamp": utc_now(),
@@ -1131,7 +1140,6 @@ class ProfessorAgent:
         surviving_rules.append(rule)
     self.memory.learned_rules = surviving_rules
 
-    # Gentle daily mean-reversion decay (2%) toward baseline 1.0 weight
     for agent_name, w in list(self.memory.agent_weights.items()):
       decayed = 1.0 + ((w - 1.0) * 0.98)
       self.memory.agent_weights[agent_name] = round(decayed, 4)
@@ -1189,7 +1197,11 @@ Return ONLY valid JSON:
     new_rule = str(review.get("new_learned_rule", "")).strip()
     if new_rule and new_rule not in self.memory.learned_rules:
       self.memory.learned_rules.append(new_rule)
-      self.memory.rule_ledger[new_rule] = {"trades": 0, "wins": 0, "total_pnl": 0.0}
+      self.memory.rule_ledger[new_rule] = {
+          "trades": 0,
+          "wins": 0,
+          "total_pnl": 0.0,
+      }
 
     addon = str(review.get("analyst_prompt_addon", "")).strip()
     if addon:
@@ -1469,7 +1481,6 @@ def reconcile_with_oanda_ledger(
     for pos in memory.portfolio.positions:
       inst = broker._normalize_instrument(pos["pair"])
       if inst not in oanda_open:
-        # Position closed on OANDA servers between ticks (server-side SL/TP fill)
         exit_px = float(live_prices.get(pos["pair"], pos["entry_price"]))
         usd_mult = float(
             pos.get(
@@ -1483,7 +1494,9 @@ def reconcile_with_oanda_ledger(
             else (float(pos["entry_price"]) - exit_px)
         )
         rem_pnl = diff * float(pos["remaining_units"]) * usd_mult
-        total_pnl = round(float(pos.get("realized_partial_pnl", 0.0)) + rem_pnl, 2)
+        total_pnl = round(
+            float(pos.get("realized_partial_pnl", 0.0)) + rem_pnl, 2
+        )
         memory.portfolio.daily_realized_pnl = round(
             memory.portfolio.daily_realized_pnl + rem_pnl, 2
         )
@@ -1575,7 +1588,12 @@ class ResearcherAgent:
 
   def _get_ohlc_frames(
       self, pair: str
-  ) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame], Optional[pd.DataFrame], str]:
+  ) -> Tuple[
+      Optional[pd.DataFrame],
+      Optional[pd.DataFrame],
+      Optional[pd.DataFrame],
+      str,
+  ]:
     if self.broker is not None:
       try:
         df_1h = self.broker.get_candles_df(pair, granularity="H1", count=80)
@@ -1780,7 +1798,6 @@ class CorrelationGuardAgent:
 
   def _usd_direction(self, pair: str, side: str) -> int:
     clean = pair.upper().replace("=X", "").replace("_", "")
-    # +1 means LONG USD, -1 means SHORT USD
     if clean.startswith("USD"):
       return 1 if side in ("BUY", "LONG") else -1
     if clean.endswith("USD"):
@@ -1823,7 +1840,9 @@ class CorrelationGuardAgent:
 
     return {
         "vote": "APPROVE",
-        "reason": f"Net USD directional exposure within cap ({total_usd_risk_pct:.2f}%).",
+        "reason": (
+            f"Net USD directional exposure within cap ({total_usd_risk_pct:.2f}%)."
+        ),
     }
 
 
@@ -1860,15 +1879,15 @@ class RiskManagerAgent:
   ) -> Dict[str, Any]:
     self.memory.portfolio.ensure_current_session()
 
-    # 1. Session & Scheduled Blackout Gate
     if not session_window.get("entries_allowed", True):
       return {
           "vote": "REJECT",
           "units": 0.0,
-          "reason": f"SESSION BLACKOUT VETO: {session_window.get('session_label')}",
+          "reason": (
+              f"SESSION BLACKOUT VETO: {session_window.get('session_label')}"
+          ),
       }
 
-    # 2. Hard Peak-to-Trough Drawdown Circuit Breaker (-8.0%)
     dd_pct = float(snapshot.get("drawdown_pct", 0.0))
     if dd_pct >= self.MAX_DRAWDOWN_PCT:
       return {
@@ -1880,7 +1899,6 @@ class RiskManagerAgent:
           ),
       }
 
-    # 3. Hard Daily Realized Loss Circuit Breaker (-2.0% of session-start equity)
     daily_loss_pct = float(snapshot.get("daily_loss_pct", 0.0))
     if daily_loss_pct >= self.MAX_DAILY_LOSS_PCT:
       return {
@@ -1897,7 +1915,6 @@ class RiskManagerAgent:
     if action == "HOLD":
       return {"vote": "REJECT", "units": 0.0, "reason": "Thesis is HOLD."}
 
-    # 4. Statistical Edge Gate: block regimes with proven negative expectancy after >= 8 trades
     active_regime = str(regime_info.get("regime", "UNKNOWN"))
     r_stat = self.memory.regime_stats.get(active_regime, {})
     r_trades = int(r_stat.get("trades", 0))
@@ -1988,7 +2005,6 @@ class RiskManagerAgent:
           ),
       }
 
-    # Intermediate drawdown throttle: cut risk in half if drawdown >= 4.5%
     dd_scale = 0.5 if dd_pct >= self.DRAWDOWN_THROTTLE_PCT else 1.0
 
     remaining_daily_budget = max(
@@ -2011,7 +2027,6 @@ class RiskManagerAgent:
           "reason": "HARD VETO: Zero remaining daily risk budget.",
       }
 
-    # Exact USD conversion per 1.0 price move per unit (handles USD_JPY accurately)
     usd_per_price_unit = compute_usd_per_price_unit(thesis["pair"], entry_price)
     usd_risk_per_unit = max(stop_distance * usd_per_price_unit, 1e-8)
     raw_units = (
@@ -2019,7 +2034,6 @@ class RiskManagerAgent:
         * confidence
         * mc_stats["size_multiplier"]
     )
-    # Cap notional exposure at 2.5x available margin/cash
     max_notional_units = (snapshot["cash_usd"] * 2.5) / max(
         entry_price * usd_per_price_unit, 0.01
     )
@@ -2334,9 +2348,7 @@ class DynamicTradeManager:
           except Exception as exc:
             print(f"[Broker Close Warning] {pair}: {exc}", flush=True)
 
-        events.append(
-            {"pair": pair, "event": reason, "pnl": total_trade_pnl}
-        )
+        events.append({"pair": pair, "event": reason, "pnl": total_trade_pnl})
         continue
 
       unrealized_move = (spot - entry) if side == "LONG" else (entry - spot)
@@ -2458,12 +2470,18 @@ class ExecutorAgent:
       if fill_tx.get("price"):
         entry_price = round(float(fill_tx["price"]), decimals)
         slippage_pips = round(
-            ((entry_price - requested_price) if side == "LONG" else (requested_price - entry_price))
+            (
+                (entry_price - requested_price)
+                if side == "LONG"
+                else (requested_price - entry_price)
+            )
             / pip_size,
             2,
         )
         self.broker.slippage_samples_pips.append(slippage_pips)
-        self.broker.slippage_samples_pips = self.broker.slippage_samples_pips[-50:]
+        self.broker.slippage_samples_pips = self.broker.slippage_samples_pips[
+            -50:
+        ]
         stop_loss = round(
             entry_price - stop_distance
             if side == "LONG"
@@ -3002,223 +3020,3 @@ def monitor_open_positions_fast(
         live_prices[p] = q["mid"]
     except Exception as exc:
       print(f"[{tag} FastMonitor Quote Warning] {exc}", flush=True)
-  elif yf is not None:
-    for pos in memory.portfolio.positions:
-      pair = pos["pair"]
-      try:
-        hist = yf.Ticker(pair).history(period="1d", interval="1m")
-        if hist is not None and not hist.empty:
-          px = round(float(hist["Close"].iloc[-1]), 5)
-          live_prices[pair] = px
-          quotes[pair] = {"bid": px, "ask": px, "mid": px, "spread_pips": 0.0}
-      except Exception:
-        pass
-
-  attribution = AlphaAttributionEngine(memory)
-  reconcile_with_oanda_ledger(
-      memory, attribution, broker, live_prices, is_shadow=is_shadow
-  )
-  trade_mgr = DynamicTradeManager(
-      memory, attribution, broker=broker, is_shadow=is_shadow
-  )
-  events = trade_mgr.manage_open_positions(
-      live_prices, last_regimes, quotes=quotes
-  )
-  if events:
-    print(f"[{tag} FastTradeMgr] Events: {json.dumps(events)}", flush=True)
-  memory.save(store, stage="FAST_POSITION_MONITOR")
-  return len(memory.portfolio.positions)
-
-
-def is_forex_market_closed() -> bool:
-  now_et = datetime.now(ZoneInfo("America/New_York"))
-  weekday, hour = now_et.weekday(), now_et.hour
-  return (
-      (weekday == 4 and hour >= 17)
-      or (weekday == 5)
-      or (weekday == 6 and hour < 17)
-  )
-
-
-def _register_shutdown_handler(
-    broker: Optional[LiveBrokerConnector],
-    store: DecentralizedStateStore,
-) -> None:
-  def _handle_sigterm(signum, frame):
-    print(
-        f"[Shutdown] Signal {signum} received — updating heartbeat...",
-        flush=True,
-    )
-    store.publish_heartbeat(
-        liveness=False, readiness=False, cycle_stage="SHUTTING_DOWN"
-    )
-    if (
-        broker is not None
-        and os.environ.get("FLATTEN_ON_SHUTDOWN", "false").lower() == "true"
-    ):
-      try:
-        print(
-            "[Shutdown] FLATTEN_ON_SHUTDOWN=true — closing all OANDA positions...",
-            flush=True,
-        )
-        broker.close_all_positions()
-      except Exception as exc:
-        print(
-            f"[Shutdown Error] Failed to close OANDA positions: {exc}",
-            flush=True,
-        )
-    raise SystemExit(0)
-
-  signal.signal(signal.SIGTERM, _handle_sigterm)
-  signal.signal(signal.SIGINT, _handle_sigterm)
-
-
-if __name__ == "__main__":
-  print(
-      f"[{BUILD_TAG}] Booting Main-Wolly-Street Multi-Agent FX Engine..."
-      f" (redis={redis is not None}, feedparser={feedparser is not None},"
-      f" yfinance={yf is not None})",
-      flush=True,
-  )
-
-  live_store = DecentralizedStateStore(namespace="live", fallback_file=MEMORY_FILE)
-  shadow_store = DecentralizedStateStore(
-      namespace="shadow", fallback_file=SHADOW_MEMORY_FILE
-  )
-
-  oanda_key = _clean_secret(os.environ.get("OANDA_API_KEY"))
-  oanda_account = _clean_secret(os.environ.get("OANDA_ACCOUNT_ID"))
-  active_broker = None
-  if oanda_key and oanda_account:
-    active_broker = LiveBrokerConnector(
-        api_key=oanda_key,
-        account_id=oanda_account,
-        base_url=_clean_secret(os.environ.get("OANDA_BASE_URL"))
-        or "[https://api-fxpractice.oanda.com](https://api-fxpractice.oanda.com)",
-    )
-    print("[Broker] Live OANDA v20 connector active.", flush=True)
-
-  _register_shutdown_handler(active_broker, live_store)
-  key_rotator = get_gemini_rotator()
-  target_pairs = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
-  cycle_num = 1
-
-  while True:
-    try:
-      live_store.publish_heartbeat(
-          liveness=True,
-          readiness=True,
-          cycle_stage="LOOP_TICK",
-          max_expected_delay_sec=300,
-      )
-
-      if is_forex_market_closed():
-        print(
-            "[Market Closed] Weekend pause active. Sleeping 30m...", flush=True
-        )
-        live_store.publish_heartbeat(
-            liveness=True,
-            readiness=True,
-            cycle_stage="WEEKEND_SLEEP",
-            max_expected_delay_sec=1920,
-        )
-        time.sleep(1800)
-        continue
-
-      print(f"\n================ CYCLE {cycle_num} ================", flush=True)
-      researcher = ResearcherAgent(
-          RegimeClassificationModule(),
-          ExogenousNewsSentimentEngine(key_rotator),
-          broker=active_broker,
-      )
-
-      live_store.publish_heartbeat(
-          liveness=True,
-          readiness=True,
-          cycle_stage="RESEARCHING",
-          max_expected_delay_sec=300,
-      )
-      shared_market_state = researcher.gather_market_state(target_pairs)
-
-      shadow_mem = run_agent_graph_cycle(
-          rotator=key_rotator,
-          store=shadow_store,
-          market_state=shared_market_state,
-          pairs=target_pairs,
-          broker=None,
-          is_shadow=True,
-      )
-
-      live_mem = run_agent_graph_cycle(
-          rotator=key_rotator,
-          store=live_store,
-          market_state=shared_market_state,
-          pairs=target_pairs,
-          broker=active_broker,
-          is_shadow=False,
-          shadow_equity_ref=shadow_mem.portfolio.equity_usd,
-      )
-
-      print(
-          f"[Benchmark] Live Equity=${live_mem.portfolio.equity_usd} vs"
-          f" Shadow Control Equity=${shadow_mem.portfolio.equity_usd}",
-          flush=True,
-      )
-
-      elapsed = 0
-      while elapsed < FULL_DEBATE_INTERVAL_SEC:
-        if is_forex_market_closed():
-          break
-
-        live_open = len(live_mem.portfolio.positions)
-        shadow_open = len(shadow_mem.portfolio.positions)
-        has_open = (live_open + shadow_open) > 0
-        sleep_step = (
-            FAST_MONITOR_INTERVAL_SEC if has_open else FULL_DEBATE_INTERVAL_SEC
-        )
-
-        live_store.publish_heartbeat(
-            liveness=True,
-            readiness=True,
-            cycle_stage="FAST_MONITOR_SLEEP" if has_open else "SLEEPING",
-            open_positions_count=live_open,
-            max_expected_delay_sec=sleep_step + 120,
-        )
-        time.sleep(sleep_step)
-        elapsed += sleep_step
-
-        if elapsed < FULL_DEBATE_INTERVAL_SEC and has_open:
-          if live_open > 0:
-            monitor_open_positions_fast(
-                store=live_store,
-                pairs=target_pairs,
-                last_regimes=shared_market_state["regimes"],
-                last_prices=shared_market_state["prices"],
-                broker=active_broker,
-                is_shadow=False,
-            )
-            live_mem = EcosystemMemory.load(live_store)
-          if shadow_open > 0:
-            monitor_open_positions_fast(
-                store=shadow_store,
-                pairs=target_pairs,
-                last_regimes=shared_market_state["regimes"],
-                last_prices=shared_market_state["prices"],
-                broker=active_broker,
-                is_shadow=True,
-            )
-            shadow_mem = EcosystemMemory.load(shadow_store)
-
-      cycle_num += 1
-
-    except SystemExit:
-      raise
-    except Exception as exc:
-      live_store.publish_heartbeat(
-          liveness=True,
-          readiness=False,
-          cycle_stage="ERROR_RECOVERY",
-          max_expected_delay_sec=180,
-      )
-      print(f"[Worker Error] {exc} — retrying in 60s...", flush=True)
-      time.sleep(60)
