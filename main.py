@@ -1,16 +1,13 @@
-import asyncio
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-import copy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import math
 import os
 import random
-import threading
+import signal
 import time
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import urllib.request
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
@@ -35,16 +32,16 @@ from google.genai import types
 import pandas as pd
 import requests
 
-BUILD_TAG = "WALLY-STREET-RAILWAY-V9"
+BUILD_TAG = "WALLY-STREET-RAILWAY-V10"
 
 
 # ==============================================================================
 # 1. MULTI-KEY CLIENT POOL & MODEL CONFIGURATION (429/503 KEY ROTATION)
 # ==============================================================================
 MODEL_CANDIDATES = [
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
 ]
 
 _DISCOVERED_MODELS: Optional[List[str]] = None
@@ -92,7 +89,6 @@ class GeminiKeyRotator:
       cleaned = _clean_secret(raw_val)
       if not cleaned:
         return
-      # Support comma-separated keys inside a single env var (e.g. GOOGLE_API_KEYS)
       parts = [p.strip().strip('"').strip("'") for p in cleaned.split(",")]
       for idx, part in enumerate(parts):
         if part and part not in seen_values:
@@ -100,7 +96,6 @@ class GeminiKeyRotator:
           tag = label if len(parts) == 1 else f"{label}[{idx + 1}]"
           found.append((tag, part))
 
-    # 1. Check standard and numbered key names in deterministic order
     base_prefixes = (
         "GOOGLE_API_KEY",
         "GEMINI_API_KEY",
@@ -114,7 +109,6 @@ class GeminiKeyRotator:
       for i in range(1, 21):
         _add_candidate(f"{base}_{i}", os.environ.get(f"{base}_{i}"))
 
-    # 2. Scan remaining environment variables for any AIza... keys or GEMINI/GOOGLE_*_KEY vars
     for env_name in sorted(os.environ.keys()):
       upper_name = env_name.upper().strip()
       if upper_name.startswith("RAILWAY_"):
@@ -135,7 +129,6 @@ class GeminiKeyRotator:
     return self._clients[0][1]
 
   def iter_clients_round_robin(self) -> List[Tuple[str, genai.Client]]:
-    """Returns all clients starting from the next rotating index and advances the pointer."""
     total = len(self._clients)
     start = self._index % total
     self._index = (self._index + 1) % total
@@ -147,7 +140,6 @@ def get_gemini_rotator() -> GeminiKeyRotator:
 
 
 def _get_active_model_list(rotator: GeminiKeyRotator) -> List[str]:
-  """Combines preferred models with live models enabled on the primary API key."""
   global _DISCOVERED_MODELS
   if _DISCOVERED_MODELS is not None:
     return _DISCOVERED_MODELS
@@ -199,7 +191,6 @@ def generate_with_fallback(
     temperature: float = 0.2,
     response_json: bool = False,
 ) -> str:
-  """Cycles across all Railway API keys (round-robin + 429/503 failover) and fallback models."""
   config = types.GenerateContentConfig(
       system_instruction=system_instruction,
       temperature=temperature,
@@ -362,6 +353,7 @@ class DecentralizedStateStore:
       readiness: bool = True,
       cycle_stage: str = "IDLE",
       open_positions_count: int = 0,
+      max_expected_delay_sec: int = 300,
   ) -> None:
     payload = {
         "timestamp_unix": time.time(),
@@ -370,11 +362,12 @@ class DecentralizedStateStore:
         "readiness": readiness,
         "cycle_stage": cycle_stage,
         "open_positions": open_positions_count,
+        "max_expected_delay_sec": max_expected_delay_sec,
         "build_tag": BUILD_TAG,
     }
     if self.client is not None:
       try:
-        self.client.set(self._key("heartbeat"), json.dumps(payload), ex=180)
+        self.client.set(self._key("heartbeat"), json.dumps(payload), ex=2400)
       except Exception as exc:
         print(f"[Heartbeat Warning] Redis write failed: {exc}", flush=True)
 
@@ -437,6 +430,7 @@ class Position:
   atr_at_entry: float
   regime_at_entry: str
   scaled_out: bool = False
+  realized_partial_pnl: float = 0.0
   opened_at: str = field(default_factory=utc_now)
   agent_attribution: Dict[str, Any] = field(default_factory=dict)
 
@@ -716,7 +710,7 @@ class MonteCarloSimulator:
 # 6. ALPHA ATTRIBUTION ENGINE & THE PROFESSOR (OFFLINE EOD MENTOR)
 # ==============================================================================
 class AlphaAttributionEngine:
-  """Tags trades with agent votes and updates agent weights based on realized PnL."""
+  """Tags trades with agent votes, logs losses to error_repository, and updates agent weights."""
 
   def __init__(self, memory: EcosystemMemory) -> None:
     self.memory = memory
@@ -726,7 +720,7 @@ class AlphaAttributionEngine:
       position: Dict[str, Any],
       exit_price: float,
       exit_reason: str,
-      realized_pnl: float,
+      total_trade_pnl: float,
   ) -> None:
     attribution = position.get("agent_attribution", {})
     record = {
@@ -734,20 +728,37 @@ class AlphaAttributionEngine:
         "position_id": position.get("position_id"),
         "pair": position.get("pair"),
         "side": position.get("side"),
-        "realized_pnl": round(realized_pnl, 2),
+        "realized_pnl": round(total_trade_pnl, 2),
         "exit_reason": exit_reason,
         "votes": attribution,
     }
     self.memory.attribution_ledger.append(record)
 
+    if total_trade_pnl < 0:
+      self.memory.error_repository.append({
+          "timestamp": utc_now(),
+          "pair": position.get("pair"),
+          "side": position.get("side"),
+          "regime": position.get("regime_at_entry"),
+          "pnl": round(total_trade_pnl, 2),
+          "reason": exit_reason,
+          "analyst_thesis": attribution.get("AnalystAgent", {}).get("detail", ""),
+      })
+
     lr = 0.03
-    outcome_sign = 1.0 if realized_pnl > 0 else -1.0
+    if total_trade_pnl > 0:
+      outcome_sign = 1.0
+    elif total_trade_pnl < 0:
+      outcome_sign = -1.0
+    else:
+      outcome_sign = 0.0
+
     for agent_name in ("AnalystAgent", "RiskManagerAgent", "PortfolioManagerAgent"):
       vote = attribution.get(agent_name, {}).get("vote", "ABSTAIN")
       current_w = self.memory.agent_weights.get(agent_name, 1.0)
-      if vote == "APPROVE":
+      if vote == "APPROVE" and outcome_sign != 0.0:
         updated_w = current_w + (lr * outcome_sign)
-      elif vote == "REJECT" and realized_pnl < 0:
+      elif vote == "REJECT" and outcome_sign < 0.0:
         updated_w = current_w + (lr * 0.5)
       else:
         updated_w = current_w
@@ -757,7 +768,7 @@ class AlphaAttributionEngine:
 
 
 class ProfessorAgent:
-  """Offline EOD mentor that audits trade logs, updates rules, and refines agent prompts."""
+  """Offline EOD mentor that audits trade logs, error repository, updates rules, and refines prompts."""
 
   def __init__(self, rotator: GeminiKeyRotator, memory: EcosystemMemory) -> None:
     self.rotator = rotator
@@ -770,11 +781,13 @@ class ProfessorAgent:
 
     recent_trades = self.memory.portfolio.trade_history[-20:]
     recent_debates = self.memory.debate_logs[-10:]
+    recent_errors = self.memory.error_repository[-10:]
     prompt = f"""
 You are The Professor, the offline EOD quantitative mentor for an autonomous multi-agent Forex system.
-Review today's closed/open trade history, agent weights, and debate logs:
+Review today's closed/open trade history, loss repository, agent weights, and debate logs:
 - Agent Weights: {json.dumps(self.memory.agent_weights)}
 - Recent Trades: {json.dumps(recent_trades)}
+- Recent Losses (Error Repository): {json.dumps(recent_errors)}
 - Recent Debates: {json.dumps(recent_debates)}
 - Existing Rules: {json.dumps(self.memory.learned_rules)}
 
@@ -814,19 +827,154 @@ Perform an offline policy evaluation and return ONLY valid JSON:
 
 
 # ==============================================================================
-# 7. CORE EXECUTION & CONSENSUS DEBATE AGENTS
+# 7. LIVE BROKER CONNECTOR (OANDA V20 REST WITH BID/ASK PRICING)
+# ==============================================================================
+class LiveBrokerConnector:
+  """OANDA v20 REST live pricing, execution & position management connector."""
+
+  def __init__(
+      self,
+      api_key: str,
+      account_id: str,
+      base_url: str = "[https://api-fxpractice.oanda.com](https://api-fxpractice.oanda.com)",
+  ) -> None:
+    self.api_key = api_key
+    self.account_id = account_id
+    self.base_url = base_url.rstrip("/")
+    self.session = requests.Session()
+    self.session.headers.update({
+        "Authorization": f"Bearer {self.api_key}",
+        "Content-Type": "application/json",
+    })
+
+  def _normalize_instrument(self, pair: str) -> str:
+    cleaned = pair.strip().upper().replace("=X", "").replace("/", "_")
+    if "_" not in cleaned and len(cleaned) == 6:
+      cleaned = f"{cleaned[:3]}_{cleaned[3:]}"
+    return cleaned
+
+  def get_live_quotes(self, pairs: List[str]) -> Dict[str, Dict[str, float]]:
+    """Fetches real-time OANDA bid, ask, mid, and spread_pips for all target pairs."""
+    inst_to_pair = {self._normalize_instrument(p): p for p in pairs}
+    instruments_csv = ",".join(inst_to_pair.keys())
+    endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/pricing"
+    resp = self.session.get(
+        endpoint, params={"instruments": instruments_csv}, timeout=8
+    )
+    resp.raise_for_status()
+
+    quotes: Dict[str, Dict[str, float]] = {}
+    for item in resp.json().get("prices", []):
+      inst = item.get("instrument")
+      pair = inst_to_pair.get(inst)
+      if not pair:
+        continue
+      bids = item.get("bids", [])
+      asks = item.get("asks", [])
+      if bids and asks:
+        bid = float(bids[0]["price"])
+        ask = float(asks[0]["price"])
+        mid = (bid + ask) / 2.0
+        pip_size = 0.01 if "JPY" in pair else 0.0001
+        decimals = 3 if "JPY" in pair else 5
+        quotes[pair] = {
+            "bid": round(bid, decimals),
+            "ask": round(ask, decimals),
+            "mid": round(mid, decimals),
+            "spread_pips": round((ask - bid) / pip_size, 2),
+        }
+    return quotes
+
+  def execute_order(
+      self,
+      pair: str,
+      side: str,
+      units: float,
+      stop_loss: Optional[float] = None,
+      take_profit: Optional[float] = None,
+  ) -> Dict[str, Any]:
+    instrument = self._normalize_instrument(pair)
+    signed_units = int(round(abs(units)))
+    if signed_units <= 0:
+      raise ValueError("Order units must round to at least 1 unit.")
+    if side.upper() in ("SELL", "SHORT"):
+      signed_units = -signed_units
+
+    decimals = 3 if "JPY" in instrument else 5
+    order_body: Dict[str, Any] = {
+        "type": "MARKET",
+        "instrument": instrument,
+        "units": str(signed_units),
+        "timeInForce": "FOK",
+        "positionFill": "DEFAULT",
+    }
+    if stop_loss is not None:
+      order_body["stopLossOnFill"] = {
+          "price": f"{float(stop_loss):.{decimals}f}"
+      }
+    if take_profit is not None:
+      order_body["takeProfitOnFill"] = {
+          "price": f"{float(take_profit):.{decimals}f}"
+      }
+
+    endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/orders"
+    resp = self.session.post(endpoint, json={"order": order_body}, timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+  def close_instrument_position(self, pair: str) -> Dict[str, Any]:
+    instrument = self._normalize_instrument(pair)
+    endpoint = (
+        f"{self.base_url}/v3/accounts/{self.account_id}/positions/{instrument}/close"
+    )
+    # Check open side first so OANDA doesn't return 400 on an empty side
+    open_endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/openPositions"
+    open_resp = self.session.get(open_endpoint, timeout=10)
+    open_resp.raise_for_status()
+    close_body: Dict[str, str] = {}
+    for pos in open_resp.json().get("positions", []):
+      if pos.get("instrument") == instrument:
+        if float(pos.get("long", {}).get("units", 0)) > 0:
+          close_body["longUnits"] = "ALL"
+        if float(pos.get("short", {}).get("units", 0)) < 0:
+          close_body["shortUnits"] = "ALL"
+        break
+
+    if not close_body:
+      return {"status": "NO_OPEN_POSITION", "instrument": instrument}
+
+    resp = self.session.put(endpoint, json=close_body, timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+  def close_all_positions(self) -> List[Dict[str, Any]]:
+    endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/openPositions"
+    resp = self.session.get(endpoint, timeout=10)
+    resp.raise_for_status()
+    results = []
+    for pos in resp.json().get("positions", []):
+      inst = pos.get("instrument")
+      if inst:
+        results.append(self.close_instrument_position(inst))
+    return results
+
+
+# ==============================================================================
+# 8. CORE EXECUTION & CONSENSUS DEBATE AGENTS
 # ==============================================================================
 class ResearcherAgent:
-  """Gathers OHLC market data, regime classification, technicals, and macro news."""
+  """Gathers OANDA live bid/ask quotes, OHLC regime classification, and macro news."""
 
   def __init__(
       self,
       regime_engine: RegimeClassificationModule,
       sentiment_engine: ExogenousNewsSentimentEngine,
+      broker: Optional[LiveBrokerConnector] = None,
       feeds: Optional[Dict[str, str]] = None,
   ) -> None:
     self.regime_engine = regime_engine
     self.sentiment_engine = sentiment_engine
+    self.broker = broker
     self.feeds = feeds or SOURCES_40
 
   def _fetch_single_feed(
@@ -866,6 +1014,7 @@ class ResearcherAgent:
 
   def gather_market_state(self, pairs: List[str]) -> Dict[str, Any]:
     prices: Dict[str, float] = {}
+    quotes: Dict[str, Dict[str, float]] = {}
     regimes: Dict[str, Dict[str, Any]] = {}
     fallback_rates = {
         "EURUSD=X": 1.0850,
@@ -873,6 +1022,14 @@ class ResearcherAgent:
         "USDJPY=X": 151.20,
     }
 
+    # 1. Fetch live OANDA bid/ask quotes first when broker is active
+    if self.broker is not None:
+      try:
+        quotes = self.broker.get_live_quotes(pairs)
+      except Exception as exc:
+        print(f"[OANDA Pricing Warning] {exc} — falling back to yfinance.", flush=True)
+
+    # 2. Fetch OHLC bars for regime & ATR classification + populate prices
     for pair in pairs:
       df = None
       if yf is not None:
@@ -881,10 +1038,24 @@ class ResearcherAgent:
         except Exception:
           df = None
 
-      if df is not None and not df.empty:
+      if pair in quotes:
+        prices[pair] = quotes[pair]["mid"]
+      elif df is not None and not df.empty:
         prices[pair] = round(float(df["Close"].iloc[-1]), 5)
+        quotes[pair] = {
+            "bid": prices[pair],
+            "ask": prices[pair],
+            "mid": prices[pair],
+            "spread_pips": 0.0,
+        }
       else:
         prices[pair] = fallback_rates.get(pair, 1.0)
+        quotes[pair] = {
+            "bid": prices[pair],
+            "ask": prices[pair],
+            "mid": prices[pair],
+            "spread_pips": 0.0,
+        }
 
       regimes[pair] = self.regime_engine.classify(pair, df)
 
@@ -907,6 +1078,7 @@ class ResearcherAgent:
     return {
         "timestamp_utc": utc_now(),
         "prices": prices,
+        "quotes": quotes,
         "regimes": regimes,
         "headlines": headlines[:25],
         "shock_filter": shock_status,
@@ -914,7 +1086,7 @@ class ResearcherAgent:
 
 
 class AnalystAgent:
-  """Evaluates technical regime + macro context to generate a directional trade thesis."""
+  """Evaluates technical regime, live spread, past pair outcomes & macro context."""
 
   def __init__(self, rotator: GeminiKeyRotator, memory: EcosystemMemory) -> None:
     self.rotator = rotator
@@ -927,19 +1099,26 @@ class AnalystAgent:
       portfolio_snapshot: Dict[str, Any],
   ) -> Dict[str, Any]:
     regime_info = market_state["regimes"].get(pair, {})
+    quote_info = market_state.get("quotes", {}).get(pair, {})
     rules_text = (
         "\n".join(f"- {r}" for r in self.memory.learned_rules)
         or "- Follow regime alignment strictly."
     )
     refinement = self.memory.prompt_refinements.get("AnalystAgent", "")
+    pair_history = [
+        t
+        for t in self.memory.attribution_ledger[-15:]
+        if t.get("pair") == pair
+    ][-5:]
 
     prompt = f"""
 You are the Analyst Agent. Generate a trade thesis for {pair} and output ONLY valid JSON.
-Spot Price: {market_state["prices"].get(pair)}
+Live Quote (OANDA Bid/Ask/Spread): {json.dumps(quote_info)}
 Market Regime & Strategy Mode: {json.dumps(regime_info)}
 Macro Sentiment: {json.dumps(market_state.get("shock_filter", {}))}
 Headlines: {json.dumps(market_state.get("headlines", [])[:12])}
 Portfolio: {json.dumps(portfolio_snapshot)}
+Recent Closed Outcomes on {pair}: {json.dumps(pair_history)}
 Learned Rules:
 {rules_text}
 Professor Refinement: {refinement}
@@ -975,7 +1154,7 @@ Return JSON:
 
 
 class RiskManagerAgent:
-  """Evaluates drawdown limits, Monte Carlo tail-risk paths, and position sizing."""
+  """Evaluates drawdown limits, spread costs, Monte Carlo tail-risk paths, and position sizing."""
 
   def __init__(
       self,
@@ -995,7 +1174,7 @@ class RiskManagerAgent:
       self,
       thesis: Dict[str, Any],
       snapshot: Dict[str, Any],
-      spot_price: float,
+      quote_info: Dict[str, float],
       regime_info: Dict[str, Any],
   ) -> Dict[str, Any]:
     if snapshot.get("drawdown_pct", 0.0) >= self.max_drawdown_pct:
@@ -1024,6 +1203,19 @@ class RiskManagerAgent:
           "reason": f"Confidence {confidence:.2f} below 0.55 minimum.",
       }
 
+    spread_pips = float(quote_info.get("spread_pips", 0.0))
+    if spread_pips > 4.0:
+      return {
+          "vote": "REJECT",
+          "units": 0.0,
+          "reason": f"Live spread {spread_pips} pips exceeds 4.0 pip safety cap.",
+      }
+
+    # BUY orders fill at the ASK; SELL orders fill at the BID
+    entry_price = float(
+        quote_info.get("ask") if action == "BUY" else quote_info.get("bid")
+    )
+
     pip_size = 0.01 if "JPY" in thesis["pair"] else 0.0001
     stop_pips = max(float(thesis.get("stop_loss_pips", 25.0)), 8.0)
     tp_pips = max(float(thesis.get("take_profit_pips", 50.0)), 12.0)
@@ -1032,7 +1224,7 @@ class RiskManagerAgent:
     side = "LONG" if action == "BUY" else "SHORT"
 
     mc_stats = self.monte_carlo.simulate_sizing_multiplier(
-        spot_price=spot_price,
+        spot_price=entry_price,
         atr=float(regime_info.get("atr", 15 * pip_size)),
         side=side,
         stop_distance=stop_distance,
@@ -1063,34 +1255,40 @@ class RiskManagerAgent:
     return {
         "vote": "APPROVE",
         "units": units,
-        "entry_price": spot_price,
+        "entry_price": entry_price,
         "stop_distance": stop_distance,
         "tp_distance": tp_distance,
         "monte_carlo": mc_stats,
         "reason": (
-            f"Approved {units} units (MC mult={mc_stats['size_multiplier']},"
-            f" VaR95={mc_stats['var_95_pct']}%)."
+            f"Approved {units} units @ {entry_price} (MC"
+            f" mult={mc_stats['size_multiplier']}, VaR95={mc_stats['var_95_pct']}%)."
         ),
     }
 
 
 class PortfolioManagerAgent:
-  """Evaluates capital concentration, currency correlation, and casts final portfolio vote."""
+  """Evaluates capital concentration, unrealized bid/ask PnL, and casts final portfolio vote."""
 
   def __init__(self, memory: EcosystemMemory) -> None:
     self.memory = memory
 
-  def get_snapshot(self, live_prices: Dict[str, float]) -> Dict[str, Any]:
+  def get_snapshot(
+      self,
+      live_prices: Dict[str, float],
+      quotes: Optional[Dict[str, Dict[str, float]]] = None,
+  ) -> Dict[str, Any]:
     p = self.memory.portfolio
     unrealized = 0.0
     for pos in p.positions:
       pair = pos["pair"]
-      price = live_prices.get(pair, pos["entry_price"])
-      diff = (
-          (price - pos["entry_price"])
-          if pos["side"] == "LONG"
-          else (pos["entry_price"] - price)
-      )
+      q = (quotes or {}).get(pair, {})
+      # LONG positions close at BID; SHORT positions close at ASK
+      if pos["side"] == "LONG":
+        mark_price = float(q.get("bid", live_prices.get(pair, pos["entry_price"])))
+        diff = mark_price - pos["entry_price"]
+      else:
+        mark_price = float(q.get("ask", live_prices.get(pair, pos["entry_price"])))
+        diff = pos["entry_price"] - mark_price
       unrealized += diff * pos["remaining_units"]
 
     p.equity_usd = round(p.cash_usd + unrealized, 2)
@@ -1227,16 +1425,16 @@ Explain why the defensive veto governs execution.
 
 
 # ==============================================================================
-# 8. DYNAMIC TRADE MANAGER & EXECUTOR AGENT
+# 9. DYNAMIC TRADE MANAGER & EXECUTOR AGENT
 # ==============================================================================
 class DynamicTradeManager:
-  """Trails stop-losses using ATR and scales out 50% of winning positions at +1.5x ATR."""
+  """Trails stop-losses using live OANDA bid/ask quotes and scales out 50% at +1.5x ATR."""
 
   def __init__(
       self,
       memory: EcosystemMemory,
       attribution_engine: AlphaAttributionEngine,
-      broker: Optional[Any] = None,
+      broker: Optional[LiveBrokerConnector] = None,
       is_shadow: bool = False,
   ) -> None:
     self.memory = memory
@@ -1248,14 +1446,21 @@ class DynamicTradeManager:
       self,
       live_prices: Dict[str, float],
       regimes: Dict[str, Dict[str, Any]],
+      quotes: Optional[Dict[str, Dict[str, float]]] = None,
   ) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
     remaining_positions: List[Dict[str, Any]] = []
 
     for pos in self.memory.portfolio.positions:
       pair = pos["pair"]
-      spot = live_prices.get(pair, pos["entry_price"])
       side = pos["side"]
+      q = (quotes or {}).get(pair, {})
+      # Use real BID to exit/mark LONG trades, real ASK to exit/mark SHORT trades
+      if side == "LONG":
+        spot = float(q.get("bid", live_prices.get(pair, pos["entry_price"])))
+      else:
+        spot = float(q.get("ask", live_prices.get(pair, pos["entry_price"])))
+
       entry = float(pos["entry_price"])
       sl = float(pos["stop_loss"])
       tp = float(pos["take_profit"])
@@ -1274,6 +1479,9 @@ class DynamicTradeManager:
         pnl = (
             (exit_price - entry) if side == "LONG" else (entry - exit_price)
         ) * units
+        total_trade_pnl = round(
+            float(pos.get("realized_partial_pnl", 0.0)) + pnl, 2
+        )
         self.memory.portfolio.cash_usd = round(
             self.memory.portfolio.cash_usd + pnl, 2
         )
@@ -1285,17 +1493,21 @@ class DynamicTradeManager:
             "status": "CLOSED",
             "exit_price": exit_price,
             "exit_reason": reason,
-            "realized_pnl": round(pnl, 2),
+            "realized_pnl": total_trade_pnl,
             "closed_at": utc_now(),
         })
-        self.attribution.record_closed_trade(pos, exit_price, reason, pnl)
+        self.attribution.record_closed_trade(
+            pos, exit_price, reason, total_trade_pnl
+        )
         if not self.is_shadow and self.broker is not None:
           try:
             self.broker.close_instrument_position(pair)
           except Exception as exc:
             print(f"[Broker Close Warning] {pair}: {exc}", flush=True)
 
-        events.append({"pair": pair, "event": reason, "pnl": round(pnl, 2)})
+        events.append(
+            {"pair": pair, "event": reason, "pnl": total_trade_pnl}
+        )
         continue
 
       unrealized_move = (spot - entry) if side == "LONG" else (entry - spot)
@@ -1308,6 +1520,9 @@ class DynamicTradeManager:
           )
           self.memory.portfolio.daily_realized_pnl = round(
               self.memory.portfolio.daily_realized_pnl + partial_pnl, 2
+          )
+          pos["realized_partial_pnl"] = round(
+              float(pos.get("realized_partial_pnl", 0.0)) + partial_pnl, 2
           )
           pos["remaining_units"] = round(units - scale_units, 2)
           pos["scaled_out"] = True
@@ -1347,7 +1562,7 @@ class ExecutorAgent:
   def __init__(
       self,
       memory: EcosystemMemory,
-      broker: Optional[Any] = None,
+      broker: Optional[LiveBrokerConnector] = None,
       is_shadow: bool = False,
   ) -> None:
     self.memory = memory
@@ -1397,6 +1612,22 @@ class ExecutorAgent:
           stop_loss=stop_loss,
           take_profit=take_profit,
       )
+      # Record exact OANDA fill price if available
+      fill_tx = broker_response.get("orderFillTransaction", {})
+      if fill_tx.get("price"):
+        entry_price = round(float(fill_tx["price"]), decimals)
+        stop_loss = round(
+            entry_price - stop_distance
+            if side == "LONG"
+            else entry_price + stop_distance,
+            decimals,
+        )
+        take_profit = round(
+            entry_price + tp_distance
+            if side == "LONG"
+            else entry_price - tp_distance,
+            decimals,
+        )
 
     pos_id = f"{'SHD' if self.is_shadow else 'LIVE'}-{pair}-{int(time.time())}"
     position = Position(
@@ -1425,93 +1656,6 @@ class ExecutorAgent:
         "position": pos_dict,
         "broker_response": broker_response,
     }
-
-
-# ==============================================================================
-# 9. LIVE BROKER CONNECTOR (OANDA V20 REST)
-# ==============================================================================
-class LiveBrokerConnector:
-  """OANDA v20 REST execution & position management connector."""
-
-  def __init__(
-      self,
-      api_key: str,
-      account_id: str,
-      base_url: str = "[https://api-fxpractice.oanda.com](https://api-fxpractice.oanda.com)",
-  ) -> None:
-    self.api_key = api_key
-    self.account_id = account_id
-    self.base_url = base_url.rstrip("/")
-    self.session = requests.Session()
-    self.session.headers.update({
-        "Authorization": f"Bearer {self.api_key}",
-        "Content-Type": "application/json",
-    })
-
-  def _normalize_instrument(self, pair: str) -> str:
-    cleaned = pair.strip().upper().replace("=X", "").replace("/", "_")
-    if "_" not in cleaned and len(cleaned) == 6:
-      cleaned = f"{cleaned[:3]}_{cleaned[3:]}"
-    return cleaned
-
-  def execute_order(
-      self,
-      pair: str,
-      side: str,
-      units: float,
-      stop_loss: Optional[float] = None,
-      take_profit: Optional[float] = None,
-  ) -> Dict[str, Any]:
-    instrument = self._normalize_instrument(pair)
-    signed_units = int(round(abs(units)))
-    if signed_units <= 0:
-      raise ValueError("Order units must round to at least 1 unit.")
-    if side.upper() in ("SELL", "SHORT"):
-      signed_units = -signed_units
-
-    decimals = 3 if "JPY" in instrument else 5
-    order_body: Dict[str, Any] = {
-        "type": "MARKET",
-        "instrument": instrument,
-        "units": str(signed_units),
-        "timeInForce": "FOK",
-        "positionFill": "DEFAULT",
-    }
-    if stop_loss is not None:
-      order_body["stopLossOnFill"] = {
-          "price": f"{float(stop_loss):.{decimals}f}"
-      }
-    if take_profit is not None:
-      order_body["takeProfitOnFill"] = {
-          "price": f"{float(take_profit):.{decimals}f}"
-      }
-
-    endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/orders"
-    resp = self.session.post(endpoint, json={"order": order_body}, timeout=10)
-    resp.raise_for_status()
-    return resp.json()
-
-  def close_instrument_position(self, pair: str) -> Dict[str, Any]:
-    instrument = self._normalize_instrument(pair)
-    endpoint = (
-        f"{self.base_url}/v3/accounts/{self.account_id}/positions/{instrument}/close"
-    )
-    resp = self.session.put(
-        endpoint, json={"longUnits": "ALL", "shortUnits": "ALL"}, timeout=10
-    )
-    resp.raise_for_status()
-    return resp.json()
-
-  def close_all_positions(self) -> List[Dict[str, Any]]:
-    endpoint = f"{self.base_url}/v3/accounts/{self.account_id}/openPositions"
-    resp = self.session.get(endpoint, timeout=10)
-    resp.raise_for_status()
-    results = []
-    for pos in resp.json().get("positions", []):
-      inst = pos.get("instrument")
-      if inst:
-        results.append(self.close_instrument_position(inst))
-    return results
 
 
 # ==============================================================================
@@ -1544,10 +1688,12 @@ def run_agent_graph_cycle(
         readiness=True,
         cycle_stage="TRADE_MANAGEMENT",
         open_positions_count=len(memory.portfolio.positions),
+        max_expected_delay_sec=300,
     )
 
+  quotes = market_state.get("quotes", {})
   mgmt_events = trade_mgr.manage_open_positions(
-      market_state["prices"], market_state["regimes"]
+      market_state["prices"], market_state["regimes"], quotes=quotes
   )
   if mgmt_events:
     print(f"[{tag} TradeMgr] Events: {json.dumps(mgmt_events)}", flush=True)
@@ -1562,22 +1708,37 @@ def run_agent_graph_cycle(
     memory.save(store, stage="SHOCK_PAUSED")
     return memory
 
-  snapshot = pm_agent.get_snapshot(market_state["prices"])
-  print(f"[{tag} Portfolio] {json.dumps(snapshot)}", flush=True)
+  initial_snapshot = pm_agent.get_snapshot(
+      market_state["prices"], quotes=quotes
+  )
+  print(f"[{tag} Portfolio] {json.dumps(initial_snapshot)}", flush=True)
 
   for pair in pairs:
+    # Refresh snapshot each pair iteration so open_positions and cash stay current
+    snapshot = pm_agent.get_snapshot(market_state["prices"], quotes=quotes)
     if not is_shadow:
       store.publish_heartbeat(
           liveness=True,
           readiness=True,
           cycle_stage=f"DEBATE_{pair}",
           open_positions_count=len(memory.portfolio.positions),
+          max_expected_delay_sec=300,
       )
 
-    spot = market_state["prices"].get(pair, 1.0)
+    quote_info = quotes.get(
+        pair,
+        {
+            "bid": market_state["prices"].get(pair, 1.0),
+            "ask": market_state["prices"].get(pair, 1.0),
+            "mid": market_state["prices"].get(pair, 1.0),
+            "spread_pips": 0.0,
+        },
+    )
     regime_info = market_state["regimes"].get(pair, {})
     thesis = analyst_agent.generate_thesis(pair, market_state, snapshot)
-    risk_eval = risk_agent.evaluate_risk(thesis, snapshot, spot, regime_info)
+    risk_eval = risk_agent.evaluate_risk(
+        thesis, snapshot, quote_info, regime_info
+    )
     pm_eval = pm_agent.evaluate_allocation(thesis, risk_eval, regime_info)
     debate = debate_node.resolve(pair, thesis, risk_eval, pm_eval)
     exec_out = executor_agent.execute(thesis, risk_eval, debate, regime_info)
@@ -1608,6 +1769,36 @@ def is_forex_market_closed() -> bool:
   )
 
 
+def _register_shutdown_handler(
+    broker: Optional[LiveBrokerConnector],
+    store: DecentralizedStateStore,
+) -> None:
+  def _handle_sigterm(signum, frame):
+    print(f"[Shutdown] Signal {signum} received — updating heartbeat...", flush=True)
+    store.publish_heartbeat(
+        liveness=False, readiness=False, cycle_stage="SHUTTING_DOWN"
+    )
+    if (
+        broker is not None
+        and os.environ.get("FLATTEN_ON_SHUTDOWN", "false").lower() == "true"
+    ):
+      try:
+        print(
+            "[Shutdown] FLATTEN_ON_SHUTDOWN=true — closing all OANDA positions...",
+            flush=True,
+        )
+        broker.close_all_positions()
+      except Exception as exc:
+        print(
+            f"[Shutdown Error] Failed to close OANDA positions: {exc}",
+            flush=True,
+        )
+    raise SystemExit(0)
+
+  signal.signal(signal.SIGTERM, _handle_sigterm)
+  signal.signal(signal.SIGINT, _handle_sigterm)
+
+
 if __name__ == "__main__":
   print(
       f"[{BUILD_TAG}] Booting Autonomous Multi-Agent FX Engine..."
@@ -1633,6 +1824,7 @@ if __name__ == "__main__":
     )
     print("[Broker] Live OANDA v20 connector active.", flush=True)
 
+  _register_shutdown_handler(active_broker, live_store)
   key_rotator = get_gemini_rotator()
   target_pairs = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
   cycle_num = 1
@@ -1640,12 +1832,21 @@ if __name__ == "__main__":
   while True:
     try:
       live_store.publish_heartbeat(
-          liveness=True, readiness=True, cycle_stage="LOOP_TICK"
+          liveness=True,
+          readiness=True,
+          cycle_stage="LOOP_TICK",
+          max_expected_delay_sec=300,
       )
 
       if is_forex_market_closed():
         print(
             "[Market Closed] Weekend pause active. Sleeping 30m...", flush=True
+        )
+        live_store.publish_heartbeat(
+            liveness=True,
+            readiness=True,
+            cycle_stage="WEEKEND_SLEEP",
+            max_expected_delay_sec=1920,
         )
         time.sleep(1800)
         continue
@@ -1654,10 +1855,14 @@ if __name__ == "__main__":
       researcher = ResearcherAgent(
           RegimeClassificationModule(),
           ExogenousNewsSentimentEngine(key_rotator),
+          broker=active_broker,
       )
 
       live_store.publish_heartbeat(
-          liveness=True, readiness=True, cycle_stage="RESEARCHING"
+          liveness=True,
+          readiness=True,
+          cycle_stage="RESEARCHING",
+          max_expected_delay_sec=300,
       )
       shared_market_state = researcher.gather_market_state(target_pairs)
 
@@ -1690,13 +1895,19 @@ if __name__ == "__main__":
           readiness=True,
           cycle_stage="SLEEPING",
           open_positions_count=len(live_mem.portfolio.positions),
+          max_expected_delay_sec=1020,
       )
       cycle_num += 1
       time.sleep(900)
 
+    except SystemExit:
+      raise
     except Exception as exc:
       live_store.publish_heartbeat(
-          liveness=True, readiness=False, cycle_stage="ERROR_RECOVERY"
+          liveness=True,
+          readiness=False,
+          cycle_stage="ERROR_RECOVERY",
+          max_expected_delay_sec=180,
       )
       print(f"[Worker Error] {exc} — retrying in 60s...", flush=True)
       time.sleep(60)
