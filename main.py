@@ -35,15 +35,14 @@ from google.genai import types
 import pandas as pd
 import requests
 
-BUILD_TAG = "WALLY-STREET-RAILWAY-V8"
+BUILD_TAG = "WALLY-STREET-RAILWAY-V9"
 
 
 # ==============================================================================
-# 1. CLIENT & MODEL CONFIGURATION (ACTIVE GEMINI 3.8 + AUTO-DISCOVERY FALLBACK)
+# 1. MULTI-KEY CLIENT POOL & MODEL CONFIGURATION (429/503 KEY ROTATION)
 # ==============================================================================
 MODEL_CANDIDATES = [
     "gemini-3.8-flash",
-    "gemini-3.8-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
 ]
@@ -61,50 +60,101 @@ def _clean_secret(val: Optional[str]) -> str:
   return val.strip().strip('"').strip("'").strip()
 
 
-def get_gemini_client() -> genai.Client:
-  """Resolves the Gemini API key across standard and custom Railway variable names."""
-  preferred_names = [
-      "GOOGLE_API_KEY",
-      "GEMINI_API_KEY",
-      "GOOGLE_GEMINI_API_KEY",
-      "GENAI_API_KEY",
-      "API_KEY",
-  ]
-  for name in preferred_names:
-    cleaned = _clean_secret(os.environ.get(name))
-    if cleaned:
-      return genai.Client(api_key=cleaned)
+class GeminiKeyRotator:
+  """Discovers all Gemini API keys in Railway env vars and rotates across them on 429/503."""
 
-  for env_name, env_val in os.environ.items():
-    cleaned = _clean_secret(env_val)
-    upper_name = env_name.upper().strip()
-    if cleaned.startswith("AIza") or (
-        ("GEMINI" in upper_name or "GOOGLE" in upper_name)
-        and "KEY" in upper_name
-        and cleaned
-    ):
-      print(f"[Auth] Loaded Gemini key from variable '{env_name}'.", flush=True)
-      return genai.Client(api_key=cleaned)
+  def __init__(self) -> None:
+    self.keys: List[Tuple[str, str]] = self._discover_all_keys()
+    if not self.keys:
+      visible_vars = sorted(
+          [k for k in os.environ.keys() if not k.startswith("RAILWAY_")]
+      )
+      raise RuntimeError(
+          "Missing Gemini API keys in container environment. Visible non-system"
+          f" variables: {visible_vars}. Add GOOGLE_API_KEY (and optional"
+          " GOOGLE_API_KEY_2, etc.) in Railway Variables and click Deploy."
+      )
+    self._clients: List[Tuple[str, genai.Client]] = [
+        (label, genai.Client(api_key=key)) for label, key in self.keys
+    ]
+    self._index: int = 0
+    print(
+        f"[Auth] Loaded {len(self._clients)} Gemini API key(s) for rotation:"
+        f" {[label for label, _ in self._clients]}",
+        flush=True,
+    )
 
-  visible_vars = sorted(
-      [k for k in os.environ.keys() if not k.startswith("RAILWAY_")]
-  )
-  raise RuntimeError(
-      "Missing Gemini API key in container environment. Visible non-system"
-      f" variables: {visible_vars}. Add GOOGLE_API_KEY directly to this"
-      " service's Variables tab and click Deploy."
-  )
+  def _discover_all_keys(self) -> List[Tuple[str, str]]:
+    found: List[Tuple[str, str]] = []
+    seen_values = set()
+
+    def _add_candidate(label: str, raw_val: Optional[str]) -> None:
+      cleaned = _clean_secret(raw_val)
+      if not cleaned:
+        return
+      # Support comma-separated keys inside a single env var (e.g. GOOGLE_API_KEYS)
+      parts = [p.strip().strip('"').strip("'") for p in cleaned.split(",")]
+      for idx, part in enumerate(parts):
+        if part and part not in seen_values:
+          seen_values.add(part)
+          tag = label if len(parts) == 1 else f"{label}[{idx + 1}]"
+          found.append((tag, part))
+
+    # 1. Check standard and numbered key names in deterministic order
+    base_prefixes = (
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_GEMINI_API_KEY",
+        "GENAI_API_KEY",
+        "GOOGLE_API_KEYS",
+        "GEMINI_API_KEYS",
+    )
+    for base in base_prefixes:
+      _add_candidate(base, os.environ.get(base))
+      for i in range(1, 21):
+        _add_candidate(f"{base}_{i}", os.environ.get(f"{base}_{i}"))
+
+    # 2. Scan remaining environment variables for any AIza... keys or GEMINI/GOOGLE_*_KEY vars
+    for env_name in sorted(os.environ.keys()):
+      upper_name = env_name.upper().strip()
+      if upper_name.startswith("RAILWAY_"):
+        continue
+      raw_val = _clean_secret(os.environ.get(env_name))
+      if not raw_val:
+        continue
+      if raw_val.startswith("AIza") or (
+          ("GEMINI" in upper_name or "GOOGLE" in upper_name)
+          and "KEY" in upper_name
+      ):
+        _add_candidate(env_name, raw_val)
+
+    return found
+
+  @property
+  def primary_client(self) -> genai.Client:
+    return self._clients[0][1]
+
+  def iter_clients_round_robin(self) -> List[Tuple[str, genai.Client]]:
+    """Returns all clients starting from the next rotating index and advances the pointer."""
+    total = len(self._clients)
+    start = self._index % total
+    self._index = (self._index + 1) % total
+    return [self._clients[(start + offset) % total] for offset in range(total)]
 
 
-def _get_active_model_list(client: genai.Client) -> List[str]:
-  """Combines preferred models with live models enabled on this API key."""
+def get_gemini_rotator() -> GeminiKeyRotator:
+  return GeminiKeyRotator()
+
+
+def _get_active_model_list(rotator: GeminiKeyRotator) -> List[str]:
+  """Combines preferred models with live models enabled on the primary API key."""
   global _DISCOVERED_MODELS
   if _DISCOVERED_MODELS is not None:
     return _DISCOVERED_MODELS
 
   candidates = list(MODEL_CANDIDATES)
   try:
-    for m in client.models.list():
+    for m in rotator.primary_client.models.list():
       name = getattr(m, "name", "") or ""
       short_name = name.replace("models/", "").strip()
       actions = getattr(m, "supported_actions", []) or []
@@ -114,6 +164,7 @@ def _get_active_model_list(client: genai.Client) -> List[str]:
           and "embedding" not in short_name
           and "image" not in short_name
           and "tts" not in short_name
+          and "lite" not in short_name
           and short_name not in candidates
       ):
         candidates.append(short_name)
@@ -125,34 +176,75 @@ def _get_active_model_list(client: genai.Client) -> List[str]:
   return candidates
 
 
+def _is_rate_or_transient_error(exc: Exception) -> bool:
+  msg = str(exc).upper()
+  return any(
+      code in msg
+      for code in (
+          "429",
+          "503",
+          "RESOURCE_EXHAUSTED",
+          "UNAVAILABLE",
+          "RATE LIMIT",
+          "QUOTA",
+          "OVERLOADED",
+      )
+  )
+
+
 def generate_with_fallback(
-    client: genai.Client,
+    rotator: GeminiKeyRotator,
     prompt: str,
     system_instruction: Optional[str] = None,
     temperature: float = 0.2,
     response_json: bool = False,
 ) -> str:
+  """Cycles across all Railway API keys (round-robin + 429/503 failover) and fallback models."""
   config = types.GenerateContentConfig(
       system_instruction=system_instruction,
       temperature=temperature,
       response_mime_type="application/json" if response_json else "text/plain",
   )
+  models = _get_active_model_list(rotator)
   last_error: Optional[Exception] = None
-  for model_name in _get_active_model_list(client):
-    try:
-      response = client.models.generate_content(
-          model=model_name,
-          contents=prompt,
-          config=config,
-      )
-      if response and response.text:
-        return response.text.strip()
-    except Exception as exc:
-      last_error = exc
-      print(f"[Fallback warning] {model_name} failed: {exc}", flush=True)
-      continue
+
+  for model_name in models:
+    rotated_clients = rotator.iter_clients_round_robin()
+    for key_label, client in rotated_clients:
+      try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=config,
+        )
+        if response and response.text:
+          return response.text.strip()
+      except Exception as exc:
+        last_error = exc
+        err_str = str(exc)
+        if _is_rate_or_transient_error(exc):
+          print(
+              f"[Key Rotate] {key_label} hit 429/503 on {model_name} — switching"
+              " to next key...",
+              flush=True,
+          )
+          time.sleep(0.5)
+          continue
+        if "404" in err_str or "NOT_FOUND" in err_str.upper():
+          print(
+              f"[Model Skip] {model_name} unavailable ({exc}) — trying next"
+              " model...",
+              flush=True,
+          )
+          break
+        print(
+            f"[Fallback warning] {key_label} / {model_name} failed: {exc}",
+            flush=True,
+        )
+        continue
+
   raise RuntimeError(
-      f"All Gemini model attempts failed. Last error: {last_error}"
+      f"All Gemini keys and model attempts failed. Last error: {last_error}"
   )
 
 
@@ -505,8 +597,8 @@ class ExogenousNewsSentimentEngine:
       "trading halted",
   )
 
-  def __init__(self, client: genai.Client) -> None:
-    self.client = client
+  def __init__(self, rotator: GeminiKeyRotator) -> None:
+    self.rotator = rotator
 
   def evaluate_shock_filter(
       self, headlines: List[Dict[str, str]]
@@ -535,7 +627,7 @@ Return ONLY valid JSON:
 - "reason": concise 1-sentence summary
 """
     raw = generate_with_fallback(
-        client=self.client,
+        rotator=self.rotator,
         prompt=prompt,
         system_instruction="Output strictly valid JSON.",
         temperature=0.1,
@@ -667,8 +759,8 @@ class AlphaAttributionEngine:
 class ProfessorAgent:
   """Offline EOD mentor that audits trade logs, updates rules, and refines agent prompts."""
 
-  def __init__(self, client: genai.Client, memory: EcosystemMemory) -> None:
-    self.client = client
+  def __init__(self, rotator: GeminiKeyRotator, memory: EcosystemMemory) -> None:
+    self.rotator = rotator
     self.memory = memory
 
   def run_eod_evaluation(self) -> Dict[str, Any]:
@@ -692,7 +784,7 @@ Perform an offline policy evaluation and return ONLY valid JSON:
 - "eod_summary": concise performance & drawdown review
 """
     raw = generate_with_fallback(
-        client=self.client,
+        rotator=self.rotator,
         prompt=prompt,
         system_instruction="Be rigorous, statistical, and output valid JSON.",
         temperature=0.2,
@@ -824,8 +916,8 @@ class ResearcherAgent:
 class AnalystAgent:
   """Evaluates technical regime + macro context to generate a directional trade thesis."""
 
-  def __init__(self, client: genai.Client, memory: EcosystemMemory) -> None:
-    self.client = client
+  def __init__(self, rotator: GeminiKeyRotator, memory: EcosystemMemory) -> None:
+    self.rotator = rotator
     self.memory = memory
 
   def generate_thesis(
@@ -861,7 +953,7 @@ Return JSON:
 - "thesis": concise 1-2 sentence rationale
 """
     raw = generate_with_fallback(
-        client=self.client,
+        rotator=self.rotator,
         prompt=prompt,
         system_instruction="Output strictly valid JSON.",
         temperature=0.2,
@@ -1058,8 +1150,8 @@ class PortfolioManagerAgent:
 class ConsensusDebateNode:
   """Reconciles independent votes from Analyst, Risk Manager, and Portfolio Manager."""
 
-  def __init__(self, client: genai.Client, memory: EcosystemMemory) -> None:
-    self.client = client
+  def __init__(self, rotator: GeminiKeyRotator, memory: EcosystemMemory) -> None:
+    self.rotator = rotator
     self.memory = memory
 
   def resolve(
@@ -1102,7 +1194,7 @@ Explain why the defensive veto governs execution.
 """
         try:
           reconciliation_note = generate_with_fallback(
-              client=self.client,
+              rotator=self.rotator,
               prompt=prompt,
               system_instruction="Be concise and objective.",
               temperature=0.1,
@@ -1426,7 +1518,7 @@ class LiveBrokerConnector:
 # 10. MULTI-AGENT STATE GRAPH & SHADOW MODE ORCHESTRATOR
 # ==============================================================================
 def run_agent_graph_cycle(
-    client: genai.Client,
+    rotator: GeminiKeyRotator,
     store: DecentralizedStateStore,
     market_state: Dict[str, Any],
     pairs: List[str],
@@ -1440,11 +1532,11 @@ def run_agent_graph_cycle(
       memory, attribution, broker=broker, is_shadow=is_shadow
   )
   pm_agent = PortfolioManagerAgent(memory)
-  analyst_agent = AnalystAgent(client, memory)
+  analyst_agent = AnalystAgent(rotator, memory)
   risk_agent = RiskManagerAgent(memory, MonteCarloSimulator())
-  debate_node = ConsensusDebateNode(client, memory)
+  debate_node = ConsensusDebateNode(rotator, memory)
   executor_agent = ExecutorAgent(memory, broker=broker, is_shadow=is_shadow)
-  professor_agent = ProfessorAgent(client, memory)
+  professor_agent = ProfessorAgent(rotator, memory)
 
   if not is_shadow:
     store.publish_heartbeat(
@@ -1541,6 +1633,7 @@ if __name__ == "__main__":
     )
     print("[Broker] Live OANDA v20 connector active.", flush=True)
 
+  key_rotator = get_gemini_rotator()
   target_pairs = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
   cycle_num = 1
 
@@ -1558,10 +1651,9 @@ if __name__ == "__main__":
         continue
 
       print(f"\n================ CYCLE {cycle_num} ================", flush=True)
-      gemini_client = get_gemini_client()
       researcher = ResearcherAgent(
           RegimeClassificationModule(),
-          ExogenousNewsSentimentEngine(gemini_client),
+          ExogenousNewsSentimentEngine(key_rotator),
       )
 
       live_store.publish_heartbeat(
@@ -1570,7 +1662,7 @@ if __name__ == "__main__":
       shared_market_state = researcher.gather_market_state(target_pairs)
 
       live_mem = run_agent_graph_cycle(
-          client=gemini_client,
+          rotator=key_rotator,
           store=live_store,
           market_state=shared_market_state,
           pairs=target_pairs,
@@ -1579,7 +1671,7 @@ if __name__ == "__main__":
       )
 
       shadow_mem = run_agent_graph_cycle(
-          client=gemini_client,
+          rotator=key_rotator,
           store=shadow_store,
           market_state=shared_market_state,
           pairs=target_pairs,
