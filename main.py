@@ -27,7 +27,7 @@ from google.genai import types
 import pandas as pd
 import requests
 
-BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V15-FULL-WEB-AGENTS"
+BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V16-SURPRISE-RISK-ESCALATION"
 FAST_MONITOR_INTERVAL_SEC: Final[int] = 60
 FULL_DEBATE_INTERVAL_SEC: Final[int] = 900
 PROFESSOR_LIBRARY_INTERVAL_SEC: Final[int] = 300
@@ -795,7 +795,7 @@ class EcosystemMemory:
 
 
 # ==============================================================================
-# 4. SESSION GUARD, REGIME CLASSIFIER & UNCERTAIN/RANGING INVESTIGATOR
+# 4. SESSION GUARD, REGIME CLASSIFIER & RANGE/ANALOGUE CONTEXT
 # ==============================================================================
 def compute_usd_per_price_unit(pair: str, spot_price: float) -> float:
   clean = pair.upper().replace("=X", "").replace("/", "_")
@@ -995,20 +995,234 @@ def build_range_and_rsi_context(
 
 
 # ==============================================================================
-# 5. RESEARCHER, ANALYST & UNCERTAIN/RANGING INVESTIGATOR (WEB-CONNECTED)
+# 5. RESEARCHER SURPRISE DETECTOR, RISK ESCALATION & ANALYST/INVESTIGATOR
 # ==============================================================================
+SURPRISE_SHOCK_KEYWORDS: Final[Tuple[str, ...]] = (
+    "emergency",
+    "unscheduled",
+    "surprise",
+    "shock",
+    "intervention",
+    "pivot",
+    "sanction",
+    "tariff",
+    "escalation",
+    "ceasefire",
+    "outage",
+    "shortage",
+    "hawkish",
+    "dovish",
+    "flash",
+    "breakout",
+    "selloff",
+    "surge",
+    "plunge",
+)
+
+
+@dataclass
+class ResearcherSurpriseTracker:
+  known_sources: Set[str] = field(default_factory=set)
+  previous_titles: Set[str] = field(default_factory=set)
+  recent_reports: List[Dict[str, Any]] = field(default_factory=list)
+
+
+def detect_hidden_changes_and_surprises(
+    pair: str,
+    regime_info: Dict[str, Any],
+    web_findings: List[Dict[str, str]],
+    headlines: List[str],
+    tracker: Optional[ResearcherSurpriseTracker] = None,
+) -> Dict[str, Any]:
+  """Identifies new outlets, unseeded/niche sources, and sudden shock/shift signals."""
+  active_tracker = tracker or ResearcherSurpriseTracker()
+  current_sources: Set[str] = set()
+  current_titles: Set[str] = set()
+  surprise_items: List[Dict[str, Any]] = []
+  new_outlets: List[str] = []
+
+  for item in web_findings:
+    src = str(item.get("source") or "WebUnknown").strip()
+    title = str(item.get("title") or "").strip()
+    snippet = str(item.get("snippet") or "").strip()
+    url = str(item.get("url") or "").strip()
+    if not title:
+      continue
+
+    current_sources.add(src)
+    current_titles.add(title)
+
+    is_new_source = src not in active_tracker.known_sources
+    is_new_title = title not in active_tracker.previous_titles
+    combined_lower = f"{title} {snippet}".lower()
+    matched_terms = [
+        kw for kw in SURPRISE_SHOCK_KEYWORDS if kw in combined_lower
+    ]
+
+    if is_new_source and src not in new_outlets:
+      new_outlets.append(src)
+
+    if matched_terms or (is_new_source and is_new_title):
+      surprise_items.append({
+          "source": src,
+          "title": title,
+          "is_new_outlet": is_new_source,
+          "is_new_story": is_new_title,
+          "shock_keywords": matched_terms,
+          "url": url,
+      })
+
+  for hl in headlines:
+    text = str(hl or "").strip()
+    if not text:
+      continue
+    src_name = "Watchlist"
+    title_part = text
+    if text.startswith("[") and "] " in text:
+      raw_src, rest = text[1:].split("] ", 1)
+      src_name = raw_src.strip()
+      title_part = rest.strip()
+
+    current_sources.add(src_name)
+    current_titles.add(title_part)
+
+    is_new_source = src_name not in active_tracker.known_sources
+    is_new_title = title_part not in active_tracker.previous_titles
+    lower_hl = title_part.lower()
+    matched_terms = [kw for kw in SURPRISE_SHOCK_KEYWORDS if kw in lower_hl]
+
+    if is_new_source and src_name not in new_outlets:
+      new_outlets.append(src_name)
+
+    if matched_terms or is_new_source:
+      surprise_items.append({
+          "source": src_name,
+          "title": title_part,
+          "is_new_outlet": is_new_source,
+          "is_new_story": is_new_title,
+          "shock_keywords": matched_terms,
+          "url": "",
+      })
+
+  active_tracker.known_sources.update(current_sources)
+  active_tracker.previous_titles = current_titles
+
+  shock_level = (
+      "ELEVATED"
+      if len(surprise_items) >= 2
+      else ("WATCH" if surprise_items else "NORMAL")
+  )
+
+  report: Dict[str, Any] = {
+      "timestamp_utc": utc_now(),
+      "pair": pair,
+      "regime": regime_info.get("regime", "RANGING"),
+      "shock_level": shock_level,
+      "new_outlets": new_outlets[:10],
+      "surprise_alerts": surprise_items[:8],
+      "summary": (
+          f"[{shock_level}] {len(surprise_items)} surprise/shift item(s), "
+          f"{len(new_outlets)} new outlet(s) on {pair.replace('=X', '')}"
+      ),
+  }
+  active_tracker.recent_reports.append(report)
+  active_tracker.recent_reports = active_tracker.recent_reports[-30:]
+  return report
+
+
+def escalate_surprise_to_risk_and_portfolio(
+    memory: EcosystemMemory,
+    store: DecentralizedStateStore,
+    surprise_report: Dict[str, Any],
+    library: Optional["ProfessorLibraryState"] = None,
+) -> Dict[str, Any]:
+  """Routes urgent researcher surprise alerts straight to RiskManagerAgent & PortfolioManagerAgent."""
+  shock_level = str(surprise_report.get("shock_level", "NORMAL")).upper()
+  pair = str(surprise_report.get("pair", ""))
+  summary = str(surprise_report.get("summary", ""))
+
+  if shock_level != "ELEVATED":
+    return {"escalated": False, "shock_level": shock_level, "pair": pair}
+
+  urgent_directive = {
+      "timestamp_utc": utc_now(),
+      "pair": pair,
+      "source_agent": "ResearcherAgent",
+      "recipients": ["RiskManagerAgent", "PortfolioManagerAgent"],
+      "action_required": "TIGHTEN_STOPS_AND_PROTECT_CAPITAL",
+      "tighten_stops": True,
+      "pause_new_entries": True,
+      "summary": summary,
+      "alerts": surprise_report.get("surprise_alerts", []),
+  }
+
+  escalations = list(memory.module_telemetry.get("urgent_risk_escalations", []))
+  escalations.append(urgent_directive)
+  memory.module_telemetry["urgent_risk_escalations"] = escalations[-20:]
+
+  protective_proposals = [
+      {
+          "agent": "RiskManagerAgent",
+          "action": "HOLD",
+          "confidence": 0.80,
+          "rationale": (
+              f"Urgent surprise escalation on {pair}: protect capital"
+              f" ({summary})"
+          ),
+          "rule_ids": ["R_URGENT_SURPRISE_RISK"],
+      },
+      {
+          "agent": "PortfolioManagerAgent",
+          "action": "HOLD",
+          "confidence": 0.78,
+          "rationale": (
+              f"Urgent surprise escalation on {pair}: hold new exposure"
+              f" ({summary})"
+          ),
+          "rule_ids": ["R_URGENT_SURPRISE_PORTFOLIO"],
+      },
+  ]
+  memory.agent_proposals.extend(protective_proposals)
+  memory.agent_proposals = memory.agent_proposals[-25:]
+
+  if library is not None:
+    ask_professor_question(
+        library=library,
+        requester="RiskManagerAgent",
+        question=(
+            f"Urgent surprise report on {pair}: verify shock impact and capital"
+            f" protection. {summary}"
+        ),
+        pair=pair.replace("=X", ""),
+        regime=str(surprise_report.get("regime", "HIGH_VOL")),
+        context={"urgent_directive": urgent_directive},
+    )
+
+  memory.save(store, stage="SURPRISE_ESCALATED_TO_RISK")
+  return {
+      "escalated": True,
+      "recipients": ["RiskManagerAgent", "PortfolioManagerAgent"],
+      "directive": urgent_directive,
+  }
+
+
 def run_researcher_agent(
     pair: str,
     regime_info: Dict[str, Any],
+    memory: Optional[EcosystemMemory] = None,
+    store: Optional[DecentralizedStateStore] = None,
+    library: Optional["ProfessorLibraryState"] = None,
+    tracker: Optional[ResearcherSurpriseTracker] = None,
     base_headlines: Optional[List[str]] = None,
     max_web_hits: int = 6,
 ) -> Dict[str, Any]:
-  """Gathers live web news, macro/geopolitical/tech context, and article snippet."""
+  """Gathers live web news, checks for new outlets/surprises, and escalates shocks to Risk/Portfolio."""
   clean_pair = pair.replace("=X", "")
   queries = [
       f"{clean_pair} forex interest rates central bank",
       f"{clean_pair} market news geopolitics economy",
-      "semiconductor tech equities dollar risk sentiment",
+      f"{clean_pair} surprise move breakout intervention risk",
+      "semiconductor tech supply chain geopolitics dollar",
   ]
 
   web_findings: List[Dict[str, str]] = []
@@ -1022,11 +1236,7 @@ def run_researcher_agent(
         seen_titles.add(title)
         web_findings.append(hit)
 
-  top_url = ""
-  for hit in web_findings:
-    if hit.get("url"):
-      top_url = hit["url"]
-      break
+  top_url = next((h.get("url", "") for h in web_findings if h.get("url")), "")
   article_excerpt = (
       LiveWebResearcher.fetch_webpage_summary(top_url, max_chars=900)
       if top_url
@@ -1040,6 +1250,24 @@ def run_researcher_agent(
       )
   )[:14]
 
+  surprise_report = detect_hidden_changes_and_surprises(
+      pair=pair,
+      regime_info=regime_info,
+      web_findings=web_findings,
+      headlines=merged_headlines,
+      tracker=tracker,
+  )
+
+  escalation: Dict[str, Any] = {"escalated": False}
+  if memory is not None and store is not None:
+    memory.module_telemetry["researcher_surprise_report"] = surprise_report
+    escalation = escalate_surprise_to_risk_and_portfolio(
+        memory=memory,
+        store=store,
+        surprise_report=surprise_report,
+        library=library,
+    )
+
   return {
       "agent": "ResearcherAgent",
       "pair": pair,
@@ -1047,6 +1275,8 @@ def run_researcher_agent(
       "headlines": merged_headlines,
       "web_findings": web_findings[:8],
       "article_excerpt": article_excerpt,
+      "surprise_report": surprise_report,
+      "escalation": escalation,
   }
 
 
@@ -1059,13 +1289,16 @@ def run_analyst_agent(
     range_ctx: Optional[Dict[str, Any]] = None,
     use_llm: bool = True,
 ) -> Dict[str, Any]:
-  """Combines live web research, technicals, and rules into a BUY/SELL/HOLD proposal."""
+  """Combines live web research, surprise alerts, technicals, and rules into a proposal."""
   bias_4h = str(regime_info.get("bias_4h", "NEUTRAL")).upper()
   bias_1h = str(regime_info.get("bias_1h", "NEUTRAL")).upper()
   edge_bias = str((range_ctx or {}).get("suggested_edge_bias", "HOLD")).upper()
+  surprise = research_pack.get("surprise_report") or {}
 
   fallback_action = "HOLD"
-  if "BULL" in bias_4h or "BULL" in bias_1h:
+  if str(surprise.get("shock_level", "")).upper() == "ELEVATED":
+    fallback_action = "HOLD"
+  elif "BULL" in bias_4h or "BULL" in bias_1h:
     fallback_action = "BUY"
   elif "BEAR" in bias_4h or "BEAR" in bias_1h:
     fallback_action = "SELL"
@@ -1078,8 +1311,8 @@ def run_analyst_agent(
       "action": fallback_action,
       "confidence": fallback_conf,
       "rationale": (
-          f"Technical bias 4H={bias_4h}/1H={bias_1h}, edge={edge_bias}, "
-          f"headlines={len(research_pack.get('headlines', []))}"
+          f"Bias 4H={bias_4h}/1H={bias_1h}, edge={edge_bias}, "
+          f"surprise={surprise.get('shock_level', 'NORMAL')}"
       ),
       "rule_ids": ["R_RESEARCH_ANALYST_WEB"],
   }
@@ -1088,10 +1321,11 @@ def run_analyst_agent(
     prompt = (
         "You are AnalystAgent in a multi-agent FX system.\n"
         "Combine multi-timeframe technicals, range/RSI context, learned rules, "
-        "and live web research from ResearcherAgent to recommend BUY, SELL, or HOLD.\n"
+        "surprise/new-outlet report, and live web research to recommend BUY, SELL, or HOLD.\n"
         f"Pair: {pair}\n"
         f"Regime info: {json.dumps(regime_info)}\n"
         f"Range context: {json.dumps(range_ctx or {})}\n"
+        f"Surprise report: {json.dumps(surprise)}\n"
         f"Researcher web findings: {json.dumps(research_pack.get('web_findings', [])[:6])}\n"
         f"Article excerpt: {json.dumps(research_pack.get('article_excerpt', '')[:600])}\n"
         f"Learned rules: {json.dumps(memory.learned_rules[-6:])}\n"
@@ -1103,8 +1337,8 @@ def run_analyst_agent(
           rotator,
           prompt=prompt,
           system_instruction=(
-              "Evaluate live web news, geopolitics, tech/macro drivers, and "
-              "technical structure. Output calibrated BUY/SELL/HOLD JSON."
+              "Evaluate live web news, surprises, geopolitics, tech/macro "
+              "drivers, and technical structure. Output calibrated BUY/SELL/HOLD JSON."
           ),
           temperature=0.2,
           response_json=True,
@@ -1271,9 +1505,12 @@ def investigate_uncertain_market(
 def run_researcher_and_analyst(
     rotator: Optional[GeminiKeyRotator],
     memory: EcosystemMemory,
+    store: DecentralizedStateStore,
     pair: str,
     regime_info: Dict[str, Any],
     df_1h: Optional[pd.DataFrame] = None,
+    library: Optional["ProfessorLibraryState"] = None,
+    tracker: Optional[ResearcherSurpriseTracker] = None,
     base_headlines: Optional[List[str]] = None,
     use_llm: bool = True,
 ) -> Dict[str, Any]:
@@ -1282,6 +1519,10 @@ def run_researcher_and_analyst(
   research_pack = run_researcher_agent(
       pair=pair,
       regime_info=regime_info,
+      memory=memory,
+      store=store,
+      library=library,
+      tracker=tracker,
       base_headlines=base_headlines,
   )
   analyst_prop = run_analyst_agent(
@@ -1297,25 +1538,43 @@ def run_researcher_and_analyst(
   action = analyst_prop["action"]
   conf = float(analyst_prop["confidence"])
   rationale = analyst_prop["rationale"]
+  shock_elevated = (
+      str((research_pack.get("surprise_report") or {}).get("shock_level", ""))
+      .upper()
+      == "ELEVATED"
+  )
+
   proposals = [
       analyst_prop,
       {
           "agent": "RiskManagerAgent",
-          "action": action,
+          "action": "HOLD" if shock_elevated else action,
           "confidence": (
-              max(0.35, round(conf * 0.85, 3)) if action != "HOLD" else 0.25
+              0.80
+              if shock_elevated
+              else (max(0.35, round(conf * 0.85, 3)) if action != "HOLD" else 0.25)
           ),
           "rationale": f"Risk check on {pair}: {rationale}",
-          "rule_ids": analyst_prop["rule_ids"],
+          "rule_ids": (
+              ["R_URGENT_SURPRISE_RISK"]
+              if shock_elevated
+              else analyst_prop["rule_ids"]
+          ),
       },
       {
           "agent": "PortfolioManagerAgent",
-          "action": action,
+          "action": "HOLD" if shock_elevated else action,
           "confidence": (
-              max(0.35, round(conf * 0.90, 3)) if action != "HOLD" else 0.25
+              0.78
+              if shock_elevated
+              else (max(0.35, round(conf * 0.90, 3)) if action != "HOLD" else 0.25)
           ),
           "rationale": f"Allocation view on {pair}: {rationale}",
-          "rule_ids": analyst_prop["rule_ids"],
+          "rule_ids": (
+              ["R_URGENT_SURPRISE_PORTFOLIO"]
+              if shock_elevated
+              else analyst_prop["rule_ids"]
+          ),
       },
   ]
 
@@ -1331,7 +1590,7 @@ def run_researcher_and_analyst(
 
 
 # ==============================================================================
-# 6. CONSENSUS, SIZING, 60s SL/TP MONITOR & PROFESSOR WEB-CONNECTED MENTOR
+# 6. CONSENSUS, SIZING, 60s SL/TP + SHOCK MONITOR & PROFESSOR MENTOR
 # ==============================================================================
 @dataclass
 class TradeExecutionConfig:
@@ -1426,6 +1685,14 @@ def execute_if_approved(
   allowed, session_note = SessionAndBlackoutGuard.check_trading_window()
   if not allowed:
     return {"status": "BLOCKED", "reason": session_note, "pair": pair}
+
+  escalations = memory.module_telemetry.get("urgent_risk_escalations") or []
+  if escalations and str(escalations[-1].get("pair", "")) == pair:
+    return {
+        "status": "SKIPPED",
+        "reason": "urgent_surprise_pause_new_entries",
+        "pair": pair,
+    }
 
   consensus = evaluate_weighted_consensus(proposals, memory, cfg)
   if consensus["action"] == "HOLD":
@@ -1949,7 +2216,14 @@ def fast_monitor_tick(
     store: DecentralizedStateStore,
     latest_prices: Dict[str, float],
 ) -> Dict[str, Any]:
+  """60s monitor: tightens stops on urgent surprise escalations and checks SL/TP exits."""
   memory.portfolio.ensure_current_session()
+  escalations = list(memory.module_telemetry.get("urgent_risk_escalations") or [])
+  urgent_pairs_tighten: Set[str] = set()
+  for esc in escalations[-5:]:
+    if esc.get("tighten_stops"):
+      urgent_pairs_tighten.add(str(esc.get("pair", "")))
+
   remaining: List[Dict[str, Any]] = []
   closed: List[Dict[str, Any]] = []
   unrealized_pnl = 0.0
@@ -1964,6 +2238,19 @@ def fast_monitor_tick(
     sl = float(pos.get("stop_loss", 0.0))
     tp = float(pos.get("take_profit", 0.0))
     usd_per_unit = float(pos.get("usd_per_price_unit", 1.0))
+
+    # RiskManager/PortfolioManager protective stop tightening on sudden surprise
+    if pair in urgent_pairs_tighten and price > 0:
+      if side == "BUY":
+        tight_sl = round(min(price * 0.9985, entry), 6)
+        if sl <= 0 or tight_sl > sl:
+          sl = tight_sl
+          pos["stop_loss"] = sl
+      else:
+        tight_sl = round(max(price * 1.0015, entry), 6)
+        if sl <= 0 or tight_sl < sl:
+          sl = tight_sl
+          pos["stop_loss"] = sl
 
     exit_reason: Optional[str] = None
     exit_price = price
@@ -2064,6 +2351,7 @@ def run_agent_loop(
   store = DecentralizedStateStore(namespace="live", fallback_file=MEMORY_FILE)
   memory = EcosystemMemory.load(store)
   library = ProfessorLibraryState()
+  surprise_tracker = ResearcherSurpriseTracker()
   classifier = RegimeClassificationModule()
   cfg = TradeExecutionConfig()
   rotator = get_gemini_rotator() if enable_llm else None
@@ -2112,9 +2400,12 @@ def run_agent_loop(
         agent_run = run_researcher_and_analyst(
             rotator=rotator,
             memory=memory,
+            store=store,
             pair=pair,
             regime_info=regime_info,
             df_1h=None,
+            library=library,
+            tracker=surprise_tracker,
             base_headlines=live_headlines,
             use_llm=enable_llm,
         )
