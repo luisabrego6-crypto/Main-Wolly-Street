@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
+import html
 import json
 import math
 import os
@@ -12,6 +13,8 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, Final, List, Optional, Set, Tuple
+from urllib.parse import quote_plus
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 try:
@@ -22,8 +25,9 @@ except Exception:
 from google import genai
 from google.genai import types
 import pandas as pd
+import requests
 
-BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V13-PROFESSOR-MENTOR"
+BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V15-FULL-WEB-AGENTS"
 FAST_MONITOR_INTERVAL_SEC: Final[int] = 60
 FULL_DEBATE_INTERVAL_SEC: Final[int] = 900
 PROFESSOR_LIBRARY_INTERVAL_SEC: Final[int] = 300
@@ -209,11 +213,22 @@ def generate_with_fallback(
     system_instruction: Optional[str] = None,
     temperature: float = 0.2,
     response_json: bool = False,
+    enable_google_search: bool = False,
 ) -> str:
+  tools_list = (
+      [types.Tool(google_search=types.GoogleSearch())]
+      if enable_google_search
+      else None
+  )
   config = types.GenerateContentConfig(
       system_instruction=system_instruction,
       temperature=temperature,
-      response_mime_type="application/json" if response_json else "text/plain",
+      response_mime_type=(
+          "application/json"
+          if (response_json and not enable_google_search)
+          else "text/plain"
+      ),
+      tools=tools_list,
   )
   models = _get_active_model_list(rotator)
   last_error: Optional[Exception] = None
@@ -266,6 +281,10 @@ def parse_json_safe(raw_text: str, fallback: Dict[str, Any]) -> Dict[str, Any]:
     if lines and lines[-1].strip() == "```":
       lines = lines[:-1]
     cleaned = "\n".join(lines).strip()
+  start_idx = cleaned.find("{")
+  end_idx = cleaned.rfind("}")
+  if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+    cleaned = cleaned[start_idx : end_idx + 1]
   try:
     data = json.loads(cleaned)
     return data if isinstance(data, dict) else fallback
@@ -274,9 +293,10 @@ def parse_json_safe(raw_text: str, fallback: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# 2. CLEAN 40-SOURCE INSTITUTIONAL WATCHLIST
+# 2. CLEAN 40-SOURCE INSTITUTIONAL WATCHLIST & LIVE WEB RESEARCH ENGINE
 # ==============================================================================
 _MD_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
 def clean_source_url(raw_url: str) -> str:
@@ -285,6 +305,11 @@ def clean_source_url(raw_url: str) -> str:
   if match:
     return (match.group(2) or match.group(1)).strip()
   return text.strip("<>").strip()
+
+
+def _clean_html_text(raw_text: str) -> str:
+  no_tags = _TAG_STRIP_RE.sub(" ", raw_text or "")
+  return " ".join(html.unescape(no_tags).split()).strip()
 
 
 RAW_SOURCES_40: Dict[str, str] = {
@@ -333,6 +358,156 @@ RAW_SOURCES_40: Dict[str, str] = {
 SOURCES_40: Dict[str, str] = {
     name: clean_source_url(url) for name, url in RAW_SOURCES_40.items()
 }
+
+
+class LiveWebResearcher:
+  """Real-time internet search, RSS watchlist reader, and webpage text lookup."""
+
+  HEADERS: Final[Dict[str, str]] = {
+      "User-Agent": (
+          "Mozilla/5.0 (compatible; WollyStreetAgents/1.0; +[https://example.local](https://example.local))"
+      )
+  }
+
+  @classmethod
+  def search_web(
+      cls,
+      query: str,
+      max_results: int = 8,
+      timeout_sec: float = 5.0,
+  ) -> List[Dict[str, str]]:
+    q = (query or "").strip()
+    if not q:
+      return []
+    results: List[Dict[str, str]] = []
+    seen_titles: Set[str] = set()
+
+    gn_url = (
+        f"[https://news.google.com/rss/search?q=](https://news.google.com/rss/search?q=){quote_plus(q)}+when:3d"
+        "&hl=en-US&gl=US&ceid=US:en"
+    )
+    try:
+      resp = requests.get(gn_url, headers=cls.HEADERS, timeout=timeout_sec)
+      if resp.status_code == 200 and resp.text:
+        root = ET.fromstring(resp.text)
+        for item in root.findall(".//item")[:max_results]:
+          title = _clean_html_text(item.findtext("title") or "")
+          link = (item.findtext("link") or "").strip()
+          pub_date = (item.findtext("pubDate") or "").strip()
+          desc = _clean_html_text(item.findtext("description") or "")[:240]
+          if title and title not in seen_titles:
+            seen_titles.add(title)
+            results.append({
+                "source": "WebSearch:GoogleNews",
+                "title": title,
+                "snippet": desc,
+                "url": link,
+                "published": pub_date,
+            })
+    except Exception:
+      pass
+
+    if len(results) < max_results:
+      ddg_url = (
+          f"[https://api.duckduckgo.com/?q=](https://api.duckduckgo.com/?q=){quote_plus(q)}"
+          "&format=json&no_html=1&skip_disambig=1"
+      )
+      try:
+        resp = requests.get(ddg_url, headers=cls.HEADERS, timeout=timeout_sec)
+        if resp.status_code == 200 and resp.text:
+          data = resp.json()
+          abstract = _clean_html_text(data.get("AbstractText") or "")
+          abstract_url = str(data.get("AbstractURL") or "")
+          heading = _clean_html_text(data.get("Heading") or q)
+          if abstract and heading not in seen_titles:
+            seen_titles.add(heading)
+            results.append({
+                "source": f"WebReference:{data.get('AbstractSource') or 'DDG'}",
+                "title": heading,
+                "snippet": abstract[:300],
+                "url": abstract_url,
+                "published": utc_now(),
+            })
+          for topic in (data.get("RelatedTopics") or [])[:4]:
+            if isinstance(topic, dict) and topic.get("Text"):
+              t_text = _clean_html_text(str(topic.get("Text")))
+              t_url = str(topic.get("FirstURL") or "")
+              if t_text and t_text[:80] not in seen_titles:
+                seen_titles.add(t_text[:80])
+                results.append({
+                    "source": "WebReference:DDG",
+                    "title": t_text[:120],
+                    "snippet": t_text[:280],
+                    "url": t_url,
+                    "published": utc_now(),
+                })
+      except Exception:
+        pass
+
+    return results[:max_results]
+
+  @classmethod
+  def fetch_webpage_summary(
+      cls, url: str, max_chars: int = 1200, timeout_sec: float = 5.0
+  ) -> str:
+    clean_url = clean_source_url(url)
+    if not clean_url.startswith(("http://", "https://")):
+      return ""
+    try:
+      resp = requests.get(clean_url, headers=cls.HEADERS, timeout=timeout_sec)
+      if resp.status_code != 200 or not resp.text:
+        return ""
+      body = re.sub(
+          r"<(script|style)[^>]*>.*?</\1>",
+          " ",
+          resp.text,
+          flags=re.IGNORECASE | re.DOTALL,
+      )
+      return _clean_html_text(body)[:max_chars]
+    except Exception:
+      return ""
+
+  @classmethod
+  def fetch_watchlist_headlines(
+      cls,
+      dynamic_sources: Optional[Dict[str, str]] = None,
+      max_feeds: int = 12,
+      items_per_feed: int = 2,
+      timeout_sec: float = 4.0,
+  ) -> List[str]:
+    all_sources: Dict[str, str] = dict(SOURCES_40)
+    for name, raw_val in (dynamic_sources or {}).items():
+      url = raw_val.split("] ", 1)[-1] if "] " in raw_val else raw_val
+      all_sources[name] = clean_source_url(url)
+
+    selected = random.sample(
+        list(all_sources.items()), k=min(max_feeds, len(all_sources))
+    )
+
+    def _pull_one(item: Tuple[str, str]) -> List[str]:
+      source_name, url = item
+      out: List[str] = []
+      try:
+        resp = requests.get(url, headers=cls.HEADERS, timeout=timeout_sec)
+        if resp.status_code != 200 or not resp.text:
+          return out
+        root = ET.fromstring(resp.text)
+        titles = root.findall(".//item/title") or root.findall(
+            ".//{[http://www.w3.org/2005/Atom](http://www.w3.org/2005/Atom)}entry/{[http://www.w3.org/2005/Atom](http://www.w3.org/2005/Atom)}title"
+        )
+        for t in titles[:items_per_feed]:
+          txt = _clean_html_text(t.text or "")
+          if txt:
+            out.append(f"[{source_name}] {txt}")
+      except Exception:
+        pass
+      return out
+
+    collected: List[str] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+      for batch in pool.map(_pull_one, selected):
+        collected.extend(batch)
+    return collected
 
 
 # ==============================================================================
@@ -819,6 +994,151 @@ def build_range_and_rsi_context(
   }
 
 
+# ==============================================================================
+# 5. RESEARCHER, ANALYST & UNCERTAIN/RANGING INVESTIGATOR (WEB-CONNECTED)
+# ==============================================================================
+def run_researcher_agent(
+    pair: str,
+    regime_info: Dict[str, Any],
+    base_headlines: Optional[List[str]] = None,
+    max_web_hits: int = 6,
+) -> Dict[str, Any]:
+  """Gathers live web news, macro/geopolitical/tech context, and article snippet."""
+  clean_pair = pair.replace("=X", "")
+  queries = [
+      f"{clean_pair} forex interest rates central bank",
+      f"{clean_pair} market news geopolitics economy",
+      "semiconductor tech equities dollar risk sentiment",
+  ]
+
+  web_findings: List[Dict[str, str]] = []
+  seen_titles: Set[str] = set()
+  for q in queries:
+    if SHUTDOWN_EVENT.is_set():
+      break
+    for hit in LiveWebResearcher.search_web(q, max_results=max_web_hits):
+      title = hit.get("title", "")
+      if title and title not in seen_titles:
+        seen_titles.add(title)
+        web_findings.append(hit)
+
+  top_url = ""
+  for hit in web_findings:
+    if hit.get("url"):
+      top_url = hit["url"]
+      break
+  article_excerpt = (
+      LiveWebResearcher.fetch_webpage_summary(top_url, max_chars=900)
+      if top_url
+      else ""
+  )
+
+  merged_headlines = list(
+      dict.fromkeys(
+          (base_headlines or [])
+          + [f"[{h['source']}] {h['title']}" for h in web_findings[:10]]
+      )
+  )[:14]
+
+  return {
+      "agent": "ResearcherAgent",
+      "pair": pair,
+      "regime": regime_info.get("regime", "RANGING"),
+      "headlines": merged_headlines,
+      "web_findings": web_findings[:8],
+      "article_excerpt": article_excerpt,
+  }
+
+
+def run_analyst_agent(
+    rotator: Optional[GeminiKeyRotator],
+    memory: EcosystemMemory,
+    pair: str,
+    regime_info: Dict[str, Any],
+    research_pack: Dict[str, Any],
+    range_ctx: Optional[Dict[str, Any]] = None,
+    use_llm: bool = True,
+) -> Dict[str, Any]:
+  """Combines live web research, technicals, and rules into a BUY/SELL/HOLD proposal."""
+  bias_4h = str(regime_info.get("bias_4h", "NEUTRAL")).upper()
+  bias_1h = str(regime_info.get("bias_1h", "NEUTRAL")).upper()
+  edge_bias = str((range_ctx or {}).get("suggested_edge_bias", "HOLD")).upper()
+
+  fallback_action = "HOLD"
+  if "BULL" in bias_4h or "BULL" in bias_1h:
+    fallback_action = "BUY"
+  elif "BEAR" in bias_4h or "BEAR" in bias_1h:
+    fallback_action = "SELL"
+  elif edge_bias in ("BUY", "SELL"):
+    fallback_action = edge_bias
+
+  fallback_conf = 0.45 if fallback_action != "HOLD" else 0.25
+  proposal: Dict[str, Any] = {
+      "agent": "AnalystAgent",
+      "action": fallback_action,
+      "confidence": fallback_conf,
+      "rationale": (
+          f"Technical bias 4H={bias_4h}/1H={bias_1h}, edge={edge_bias}, "
+          f"headlines={len(research_pack.get('headlines', []))}"
+      ),
+      "rule_ids": ["R_RESEARCH_ANALYST_WEB"],
+  }
+
+  if use_llm and rotator is not None and not SHUTDOWN_EVENT.is_set():
+    prompt = (
+        "You are AnalystAgent in a multi-agent FX system.\n"
+        "Combine multi-timeframe technicals, range/RSI context, learned rules, "
+        "and live web research from ResearcherAgent to recommend BUY, SELL, or HOLD.\n"
+        f"Pair: {pair}\n"
+        f"Regime info: {json.dumps(regime_info)}\n"
+        f"Range context: {json.dumps(range_ctx or {})}\n"
+        f"Researcher web findings: {json.dumps(research_pack.get('web_findings', [])[:6])}\n"
+        f"Article excerpt: {json.dumps(research_pack.get('article_excerpt', '')[:600])}\n"
+        f"Learned rules: {json.dumps(memory.learned_rules[-6:])}\n"
+        "Return ONLY valid JSON:\n"
+        '{"action":"BUY|SELL|HOLD","confidence":0.55,"rationale":"concise reason","rule_ids":["R_RESEARCH_ANALYST_WEB"]}'
+    )
+    try:
+      raw = generate_with_fallback(
+          rotator,
+          prompt=prompt,
+          system_instruction=(
+              "Evaluate live web news, geopolitics, tech/macro drivers, and "
+              "technical structure. Output calibrated BUY/SELL/HOLD JSON."
+          ),
+          temperature=0.2,
+          response_json=True,
+      )
+      parsed = parse_json_safe(raw, {})
+      act = str(parsed.get("action", fallback_action)).upper()
+      act = (
+          "BUY"
+          if act in ("BUY", "LONG")
+          else ("SELL" if act in ("SELL", "SHORT") else "HOLD")
+      )
+      conf = max(
+          0.0,
+          min(0.90, round(float(parsed.get("confidence", fallback_conf)), 3)),
+      )
+      rat = str(parsed.get("rationale", proposal["rationale"])).strip()
+      rids = [
+          str(r)
+          for r in (parsed.get("rule_ids") or ["R_RESEARCH_ANALYST_WEB"])
+          if r
+      ]
+      proposal = {
+          "agent": "AnalystAgent",
+          "action": act,
+          "confidence": conf,
+          "rationale": rat or proposal["rationale"],
+          "rule_ids": rids or ["R_RESEARCH_ANALYST_WEB"],
+      }
+    except Exception as exc:
+      print(f"[AnalystAgent Fallback] {pair}: {exc}", flush=True)
+
+  return proposal
+
+
 def investigate_uncertain_market(
     rotator: Optional[GeminiKeyRotator],
     memory: EcosystemMemory,
@@ -828,10 +1148,17 @@ def investigate_uncertain_market(
     headlines: Optional[List[str]] = None,
     use_llm: bool = True,
 ) -> Dict[str, Any]:
+  """Investigates RANGING, HIGH_VOL, or mixed setups using analogues, range/RSI, and live web search."""
   regime = str(regime_info.get("regime", "RANGING"))
   analogues = find_historical_regime_analogues(memory, pair, regime)
   range_ctx = build_range_and_rsi_context(pair, df_1h, regime_info)
-  top_headlines = (headlines or [])[:12]
+
+  clean_pair = pair.replace("=X", "")
+  live_web_hits = LiveWebResearcher.search_web(
+      f"{clean_pair} forex central bank outlook", max_results=5
+  )
+  web_headlines = [f"[{h['source']}] {h['title']}" for h in live_web_hits]
+  combined_headlines = list(dict.fromkeys((headlines or []) + web_headlines))[:14]
 
   fallback_action = range_ctx.get("suggested_edge_bias", "HOLD")
   fallback_conf = 0.42 if fallback_action in ("BUY", "SELL") else 0.25
@@ -856,7 +1183,7 @@ def investigate_uncertain_market(
         f"Regime info: {json.dumps(regime_info)}\n"
         f"Range & RSI context: {json.dumps(range_ctx)}\n"
         f"Historical regime analogues: {json.dumps(analogues)}\n"
-        f"Recent macro/geopolitical/tech headlines: {json.dumps(top_headlines)}\n"
+        f"Live web search & macro headlines: {json.dumps(combined_headlines)}\n"
         f"Active learned rules: {json.dumps(memory.learned_rules[-6:])}\n"
         "Return ONLY valid JSON:\n"
         '{"probable_bias":"BUY|SELL|HOLD","setup_type":"MEAN_REVERSION|BREAKOUT_WATCH|CAUTIOUS_TREND|RANGE_WAIT",'
@@ -941,8 +1268,70 @@ def investigate_uncertain_market(
   }
 
 
+def run_researcher_and_analyst(
+    rotator: Optional[GeminiKeyRotator],
+    memory: EcosystemMemory,
+    pair: str,
+    regime_info: Dict[str, Any],
+    df_1h: Optional[pd.DataFrame] = None,
+    base_headlines: Optional[List[str]] = None,
+    use_llm: bool = True,
+) -> Dict[str, Any]:
+  """Runs ResearcherAgent + AnalystAgent with live web search and builds agent proposals."""
+  range_ctx = build_range_and_rsi_context(pair, df_1h, regime_info)
+  research_pack = run_researcher_agent(
+      pair=pair,
+      regime_info=regime_info,
+      base_headlines=base_headlines,
+  )
+  analyst_prop = run_analyst_agent(
+      rotator=rotator,
+      memory=memory,
+      pair=pair,
+      regime_info=regime_info,
+      research_pack=research_pack,
+      range_ctx=range_ctx,
+      use_llm=use_llm,
+  )
+
+  action = analyst_prop["action"]
+  conf = float(analyst_prop["confidence"])
+  rationale = analyst_prop["rationale"]
+  proposals = [
+      analyst_prop,
+      {
+          "agent": "RiskManagerAgent",
+          "action": action,
+          "confidence": (
+              max(0.35, round(conf * 0.85, 3)) if action != "HOLD" else 0.25
+          ),
+          "rationale": f"Risk check on {pair}: {rationale}",
+          "rule_ids": analyst_prop["rule_ids"],
+      },
+      {
+          "agent": "PortfolioManagerAgent",
+          "action": action,
+          "confidence": (
+              max(0.35, round(conf * 0.90, 3)) if action != "HOLD" else 0.25
+          ),
+          "rationale": f"Allocation view on {pair}: {rationale}",
+          "rule_ids": analyst_prop["rule_ids"],
+      },
+  ]
+
+  memory.agent_proposals.extend(proposals)
+  memory.agent_proposals = memory.agent_proposals[-25:]
+
+  return {
+      "research": research_pack,
+      "analyst": analyst_prop,
+      "range_context": range_ctx,
+      "proposals": proposals,
+  }
+
+
 # ==============================================================================
-# 5. CONSENSUS, SIZING, 60s SL/TP MONITOR & PROFESSOR LIVING LIBRARY + MENTOR
+# 6. CONSENSUS, SIZING, 60s SL/TP MONITOR & PROFESSOR WEB-CONNECTED MENTOR
 # ==============================================================================
 @dataclass
 class TradeExecutionConfig:
@@ -1148,6 +1537,7 @@ class ProfessorLibraryState:
   commentator_checks: List[Dict[str, Any]] = field(default_factory=list)
   open_questions: List[Dict[str, Any]] = field(default_factory=list)
   answered_guidance: List[Dict[str, Any]] = field(default_factory=list)
+  web_research_cache: List[Dict[str, Any]] = field(default_factory=list)
 
 
 PROFIT_DECISION_AGENTS: Final[Tuple[str, ...]] = (
@@ -1181,6 +1571,63 @@ def ask_professor_question(
   return q_id
 
 
+def professor_research_web_for_question(
+    rotator: Optional[GeminiKeyRotator],
+    library: ProfessorLibraryState,
+    query: str,
+    context: Optional[Dict[str, Any]] = None,
+    use_llm: bool = True,
+) -> Dict[str, Any]:
+  """Professor searches the live web and optionally uses Gemini Google Search grounding."""
+  web_hits = LiveWebResearcher.search_web(query, max_results=6)
+  library.web_research_cache.extend(web_hits)
+  library.web_research_cache = library.web_research_cache[-60:]
+
+  summary = "; ".join(
+      f"{h['title']} ({h['source']})" for h in web_hits[:3]
+  ) or "No live web hits returned."
+
+  if use_llm and rotator is not None and not SHUTDOWN_EVENT.is_set():
+    prompt = (
+        "You are the Professor research mentor. Synthesize live internet search "
+        "results to answer a trading question clearly and factually.\n"
+        f"Question/Topic: {query}\n"
+        f"Context: {json.dumps(context or {})}\n"
+        f"Live web search findings: {json.dumps(web_hits)}\n"
+        "Give a concise 2-3 sentence empirical takeaway."
+    )
+    try:
+      try:
+        ans = generate_with_fallback(
+            rotator,
+            prompt=prompt,
+            system_instruction="Use live web findings to provide factual market research.",
+            temperature=0.2,
+            response_json=False,
+            enable_google_search=True,
+        )
+      except Exception:
+        ans = generate_with_fallback(
+            rotator,
+            prompt=prompt,
+            system_instruction="Synthesize the provided web search findings factually.",
+            temperature=0.2,
+            response_json=False,
+            enable_google_search=False,
+        )
+      if ans:
+        summary = ans.strip()
+    except Exception as exc:
+      print(f"[Professor Web Research Fallback] {exc}", flush=True)
+
+  return {
+      "query": query,
+      "hits_count": len(web_hits),
+      "web_hits": web_hits,
+      "summary": summary,
+  }
+
+
 def professor_check_agents_understanding(
     rotator: Optional[GeminiKeyRotator],
     memory: EcosystemMemory,
@@ -1190,7 +1637,7 @@ def professor_check_agents_understanding(
     market_context: Optional[Dict[str, Any]] = None,
     use_llm: bool = True,
 ) -> Dict[str, Any]:
-  """Checks every profit-decision agent to see if they need help understanding setups."""
+  """Checks every profit-decision agent and uses live web research when an agent needs help."""
   proposals = (
       recent_proposals
       if recent_proposals is not None
@@ -1240,6 +1687,9 @@ def professor_check_agents_understanding(
       })
 
   guidance_added = 0
+  pair_hint = str((market_context or {}).get("pair", "EURUSD")).replace("=X", "")
+  regime_hint = str((market_context or {}).get("regime", "RANGING"))
+
   for entry in agents_needing_help:
     agent_name = str(entry["agent"])
     reason = str(entry["reason"])
@@ -1247,41 +1697,21 @@ def professor_check_agents_understanding(
         library=library,
         requester=agent_name,
         question=(
-            f"Do you need help understanding current profit setups? Trigger: {reason}."
+            f"Do you need help understanding {pair_hint} ({regime_hint})? Trigger: {reason}."
         ),
-        regime=str((market_context or {}).get("regime", "ALL")),
+        pair=pair_hint,
+        regime=regime_hint,
         context={"audit": entry, "market_context": market_context or {}},
     )
-    guidance_text = (
-        f"Check {(market_context or {}).get('regime', 'current')} regime, 1H/4H "
-        f"bias, and risk/reward before defaulting to HOLD ({reason})."
+
+    web_research = professor_research_web_for_question(
+        rotator=rotator,
+        library=library,
+        query=f"{pair_hint} forex macro drivers {regime_hint}",
+        context={"agent": agent_name, "reason": reason, "market": market_context or {}},
+        use_llm=use_llm,
     )
-    if use_llm and rotator is not None and not SHUTDOWN_EVENT.is_set():
-      prompt = (
-          "You are the Professor mentoring a profit-decision trading agent.\n"
-          f"Agent needing help: {agent_name}\n"
-          f"Audit findings: {json.dumps(entry)}\n"
-          f"Market context: {json.dumps(market_context or {})}\n"
-          f"Active rules: {json.dumps(memory.learned_rules[-5:])}\n"
-          "Give concise, practical guidance in 1-2 short sentences. "
-          'Return ONLY JSON: {"guidance":"..."}'
-      )
-      try:
-        raw = generate_with_fallback(
-            rotator,
-            prompt=prompt,
-            system_instruction="Be a practical trading mentor. Output JSON only.",
-            temperature=0.2,
-            response_json=True,
-        )
-        parsed = parse_json_safe(raw, {})
-        llm_guidance = str(parsed.get("guidance", "")).strip()
-        if llm_guidance:
-          guidance_text = llm_guidance
-      except Exception as exc:
-        print(
-            f"[Professor Agent Check Warning] {agent_name}: {exc}", flush=True
-        )
+    guidance_text = web_research["summary"]
 
     for q in reversed(library.open_questions):
       if q.get("id") == q_id:
@@ -1293,6 +1723,7 @@ def professor_check_agents_understanding(
         "question_id": q_id,
         "requester": agent_name,
         "reason": reason,
+        "web_hits_used": web_research["hits_count"],
         "guidance": guidance_text,
         "created_at": utc_now(),
     })
@@ -1390,12 +1821,39 @@ def professor_absorb_and_answer_tick(
     price_context: Optional[Dict[str, Any]] = None,
     use_llm: bool = True,
 ) -> Dict[str, Any]:
+  """Pulls live web feeds + searches the internet to answer open agent questions."""
+  live_feeds = (
+      headlines
+      if headlines is not None
+      else LiveWebResearcher.fetch_watchlist_headlines(
+          dynamic_sources=library.dynamic_sources, max_feeds=12
+      )
+  )
   pending = [q for q in library.open_questions if q.get("status") == "OPEN"]
-  if not pending and not headlines:
-    return {"answered": 0, "library_size": len(library.knowledge_entries)}
-
   q_to_answer = pending[0] if pending else None
-  top_headlines = (headlines or [])[:10]
+
+  web_answer_pack: Optional[Dict[str, Any]] = None
+  if q_to_answer is not None:
+    web_answer_pack = professor_research_web_for_question(
+        rotator=rotator,
+        library=library,
+        query=str(q_to_answer.get("question", "")),
+        context=q_to_answer.get("context"),
+        use_llm=use_llm,
+    )
+    q_to_answer["status"] = "ANSWERED"
+    q_to_answer["answered_at"] = utc_now()
+    library.answered_guidance.append({
+        "question_id": q_to_answer["id"],
+        "requester": q_to_answer["requester"],
+        "question": q_to_answer["question"],
+        "answer": web_answer_pack["summary"],
+        "web_hits_used": web_answer_pack["hits_count"],
+        "created_at": utc_now(),
+    })
+    library.answered_guidance = library.answered_guidance[-50:]
+
+  top_headlines = live_feeds[:10]
   entry: Dict[str, Any] = {
       "timestamp": utc_now(),
       "sources_count": len(SOURCES_40) + len(library.dynamic_sources),
@@ -1403,14 +1861,17 @@ def professor_absorb_and_answer_tick(
       "price_context": price_context or {},
   }
 
-  if use_llm and rotator is not None and not SHUTDOWN_EVENT.is_set():
+  if (
+      use_llm
+      and rotator is not None
+      and not SHUTDOWN_EVENT.is_set()
+      and top_headlines
+  ):
     prompt = (
-        "You are the Professor living library and mentor for an FX trading bot.\n"
-        f"Total sources: {len(SOURCES_40) + len(library.dynamic_sources)}\n"
-        f"Recent headlines: {json.dumps(top_headlines)}\n"
+        "You are the Professor living library for an FX trading bot.\n"
+        f"Live web headlines: {json.dumps(top_headlines)}\n"
         f"Market context: {json.dumps(price_context or {})}\n"
-        f"Pending question: {json.dumps(q_to_answer)}\n"
-        'Return ONLY JSON: {"knowledge_note":"...","commentator_verdict":"SUPPORTED|MIXED|UNVERIFIED|CONTRASTED","answer_for_agent":"...","rule_tag":"ALL"}'
+        'Return ONLY JSON: {"knowledge_note":"...","commentator_verdict":"SUPPORTED|MIXED|UNVERIFIED|CONTRASTED","rule_tag":"ALL"}'
     )
     try:
       raw = generate_with_fallback(
@@ -1419,43 +1880,39 @@ def professor_absorb_and_answer_tick(
       parsed = parse_json_safe(raw, {})
       note = str(parsed.get("knowledge_note", "")).strip()
       verdict = str(parsed.get("commentator_verdict", "UNVERIFIED")).upper()
-      answer = str(parsed.get("answer_for_agent", "")).strip()
       rule_tag = str(parsed.get("rule_tag", "ALL")).upper()
 
       if note:
         entry["note"] = note
         library.knowledge_entries.append(entry)
         library.knowledge_entries = library.knowledge_entries[-100:]
-      if top_headlines:
-        library.commentator_checks.append({
-            "timestamp": utc_now(),
-            "headline": top_headlines[0],
-            "verdict": verdict,
-        })
-        library.commentator_checks = library.commentator_checks[-100:]
-      if q_to_answer is not None and answer:
-        q_to_answer["status"] = "ANSWERED"
-        q_to_answer["answered_at"] = utc_now()
-        library.answered_guidance.append({
-            "question_id": q_to_answer["id"],
-            "requester": q_to_answer["requester"],
-            "question": q_to_answer["question"],
-            "answer": answer,
-            "created_at": utc_now(),
-        })
-        library.answered_guidance = library.answered_guidance[-50:]
-        formatted = f"[PROF_QA][{rule_tag}] {answer[:180]}"
+        formatted = f"[PROF_LIB][{rule_tag}] {note[:160]}"
         if formatted not in memory.learned_rules:
           memory.learned_rules.append(formatted)
           memory.learned_rules = memory.learned_rules[-12:]
+      library.commentator_checks.append({
+          "timestamp": utc_now(),
+          "headline": top_headlines[0],
+          "verdict": verdict,
+      })
+      library.commentator_checks = library.commentator_checks[-100:]
     except Exception as exc:
       print(f"[Professor Library Warning] {exc}", flush=True)
+  elif top_headlines:
+    entry["note"] = top_headlines[0]
+    library.knowledge_entries.append(entry)
+    library.knowledge_entries = library.knowledge_entries[-100:]
 
+  memory.module_telemetry["professor_web_research"] = {
+      "live_headlines_fetched": len(live_feeds),
+      "web_cache_size": len(library.web_research_cache),
+      "answered_questions": len(library.answered_guidance),
+      "last_run_utc": utc_now(),
+  }
   memory.save(store, stage="PROFESSOR_LIBRARY_TICK")
   return {
-      "answered": (
-          1 if (q_to_answer and q_to_answer.get("status") == "ANSWERED") else 0
-      ),
+      "answered": 1 if web_answer_pack is not None else 0,
+      "headlines_fetched": len(live_feeds),
       "library_size": len(library.knowledge_entries),
   }
 
@@ -1602,7 +2059,6 @@ def install_graceful_shutdown_handlers(
 def run_agent_loop(
     pairs: Optional[List[str]] = None,
     enable_llm: bool = False,
-    headlines: Optional[List[str]] = None,
 ) -> None:
   watchlist = pairs or ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
   store = DecentralizedStateStore(namespace="live", fallback_file=MEMORY_FILE)
@@ -1641,29 +2097,49 @@ def run_agent_loop(
 
     if now_mono - last_debate_ts >= FULL_DEBATE_INTERVAL_SEC:
       last_debate_ts = now_mono
+      live_headlines = LiveWebResearcher.fetch_watchlist_headlines(
+          dynamic_sources=library.dynamic_sources, max_feeds=10
+      )
       last_regime: Dict[str, Any] = {}
       for pair in watchlist:
         if SHUTDOWN_EVENT.is_set():
           break
-        # Pass your live df_1h, df_4h, df_15m DataFrames and live headlines here
         regime_info = classifier.classify_multi_timeframe(
             pair=pair, df_1h=None, df_4h=None, df_15m=None
         )
         last_regime = regime_info
-        inv = investigate_uncertain_market(
+
+        agent_run = run_researcher_and_analyst(
             rotator=rotator,
             memory=memory,
             pair=pair,
             regime_info=regime_info,
             df_1h=None,
-            headlines=headlines,
+            base_headlines=live_headlines,
             use_llm=enable_llm,
         )
+        proposals = agent_run["proposals"]
+
+        if str(regime_info.get("regime", "RANGING")) in (
+            "RANGING",
+            "HIGH_VOL",
+        ):
+          inv = investigate_uncertain_market(
+              rotator=rotator,
+              memory=memory,
+              pair=pair,
+              regime_info=regime_info,
+              df_1h=None,
+              headlines=agent_run["research"]["headlines"],
+              use_llm=enable_llm,
+          )
+          proposals = inv["proposals"]
+
         outcome = execute_if_approved(
             memory=memory,
             store=store,
             regime_info=regime_info,
-            proposals=inv["proposals"],
+            proposals=proposals,
             cfg=cfg,
         )
         print(
