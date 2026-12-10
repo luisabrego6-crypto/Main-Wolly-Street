@@ -1,8 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
+import random
 import re
 import signal
 import statistics
@@ -21,9 +23,10 @@ from google import genai
 from google.genai import types
 import pandas as pd
 
-BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V12-SHUTDOWN-FIX"
+BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V13-PROFESSOR-MENTOR"
 FAST_MONITOR_INTERVAL_SEC: Final[int] = 60
 FULL_DEBATE_INTERVAL_SEC: Final[int] = 900
+PROFESSOR_LIBRARY_INTERVAL_SEC: Final[int] = 300
 SHUTDOWN_EVENT = threading.Event()
 
 
@@ -108,6 +111,11 @@ class GeminiKeyRotator:
         (label, genai.Client(api_key=key)) for label, key in self.keys
     ]
     self._index: int = 0
+    print(
+        f"[Auth] Loaded {len(self._clients)} AI Studio key(s) for rotation:"
+        f" {[label for label, _ in self._clients]}",
+        flush=True,
+    )
 
   def _discover_studio_keys(self) -> List[Tuple[str, str]]:
     found: List[Tuple[str, str]] = []
@@ -328,13 +336,15 @@ SOURCES_40: Dict[str, str] = {
 
 
 # ==============================================================================
-# 3. STATE STORE, PORTFOLIO & ECOSYSTEM MEMORY
+# 3. ATOMIC STATE STORE, PORTFOLIO & ECOSYSTEM MEMORY
 # ==============================================================================
 DATA_DIR = "/app/data" if os.path.isdir("/app/data") else "."
 MEMORY_FILE = os.path.join(DATA_DIR, "forex_ecosystem_memory.json")
 
 
 class DecentralizedStateStore:
+  """State Manager: Atomic JSON writes + Redis checkpoint & heartbeat persistence."""
+
   def __init__(
       self,
       namespace: str = "live",
@@ -357,7 +367,16 @@ class DecentralizedStateStore:
         )
         self.client.ping()
         self.redis_connected = True
-      except Exception:
+        print(
+            f"[StateManager:{self.namespace}] Connected to Redis.",
+            flush=True,
+        )
+      except Exception as exc:
+        print(
+            f"[StateManager:{self.namespace}] Redis unavailable ({exc}) — using"
+            " atomic local JSON persistence.",
+            flush=True,
+        )
         self.client = None
 
   def _key(self, suffix: str) -> str:
@@ -809,7 +828,6 @@ def investigate_uncertain_market(
     headlines: Optional[List[str]] = None,
     use_llm: bool = True,
 ) -> Dict[str, Any]:
-  """Investigates RANGING, HIGH_VOL, or mixed-timeframe regimes using analogues, range/RSI, and news."""
   regime = str(regime_info.get("regime", "RANGING"))
   analogues = find_historical_regime_analogues(memory, pair, regime)
   range_ctx = build_range_and_rsi_context(pair, df_1h, regime_info)
@@ -859,13 +877,22 @@ def investigate_uncertain_market(
       )
       parsed = parse_json_safe(raw, {})
       bias = str(parsed.get("probable_bias", fallback_action)).upper()
-      bias = "BUY" if bias in ("BUY", "LONG") else ("SELL" if bias in ("SELL", "SHORT") else "HOLD")
-      conf = max(0.0, min(0.85, round(float(parsed.get("confidence", fallback_conf)), 3)))
+      bias = (
+          "BUY"
+          if bias in ("BUY", "LONG")
+          else ("SELL" if bias in ("SELL", "SHORT") else "HOLD")
+      )
+      conf = max(
+          0.0,
+          min(0.85, round(float(parsed.get("confidence", fallback_conf)), 3)),
+      )
       thesis = {
           "probable_bias": bias,
           "setup_type": str(parsed.get("setup_type", thesis["setup_type"])),
           "confidence": conf,
-          "key_drivers": list(parsed.get("key_drivers") or thesis["key_drivers"])[:5],
+          "key_drivers": list(
+              parsed.get("key_drivers") or thesis["key_drivers"]
+          )[:5],
           "rationale": str(parsed.get("rationale", "")),
           "analogues_summary": thesis["analogues_summary"],
       }
@@ -874,21 +901,36 @@ def investigate_uncertain_market(
 
   action = thesis["probable_bias"]
   conf = float(thesis["confidence"])
+  rationale = thesis.get("rationale") or ", ".join(thesis["key_drivers"])
   proposals = [
-      {"agent": "AnalystAgent", "action": action, "confidence": conf, "rule_ids": ["R_INVESTIGATE_REGIME"]},
+      {
+          "agent": "AnalystAgent",
+          "action": action,
+          "confidence": conf,
+          "rationale": rationale,
+          "rule_ids": ["R_INVESTIGATE_REGIME"],
+      },
       {
           "agent": "RiskManagerAgent",
           "action": action,
-          "confidence": max(0.35, round(conf * 0.85, 3)) if action != "HOLD" else 0.25,
+          "confidence": (
+              max(0.35, round(conf * 0.85, 3)) if action != "HOLD" else 0.25
+          ),
+          "rationale": rationale,
           "rule_ids": ["R_INVESTIGATE_REGIME"],
       },
       {
           "agent": "PortfolioManagerAgent",
           "action": action,
-          "confidence": max(0.35, round(conf * 0.90, 3)) if action != "HOLD" else 0.25,
+          "confidence": (
+              max(0.35, round(conf * 0.90, 3)) if action != "HOLD" else 0.25
+          ),
+          "rationale": rationale,
           "rule_ids": ["R_INVESTIGATE_REGIME"],
       },
   ]
+  memory.agent_proposals.extend(proposals)
+  memory.agent_proposals = memory.agent_proposals[-25:]
 
   return {
       "pair": pair,
@@ -900,7 +942,7 @@ def investigate_uncertain_market(
 
 
 # ==============================================================================
-# 5. CONSENSUS, SIZING, 60s SL/TP MONITOR & PROFESSOR LOOP
+# 5. CONSENSUS, SIZING, 60s SL/TP MONITOR & PROFESSOR LIVING LIBRARY + MENTOR
 # ==============================================================================
 @dataclass
 class TradeExecutionConfig:
@@ -939,17 +981,47 @@ def evaluate_weighted_consensus(
         active_rules.append(str(rid))
 
   if weight_den <= 0:
-    return {"action": "HOLD", "score": 0.0, "confidence": 0.0, "reason": "no_weights", "rule_ids": []}
+    return {
+        "action": "HOLD",
+        "score": 0.0,
+        "confidence": 0.0,
+        "reason": "no_weights",
+        "rule_ids": [],
+    }
 
   score = round(weighted_num / weight_den, 4)
   avg_conf = round(conf_num / weight_den, 4)
   if avg_conf < cfg.min_avg_confidence and abs(score) < cfg.min_weighted_score:
-    return {"action": "HOLD", "score": score, "confidence": avg_conf, "reason": "below_floor", "rule_ids": active_rules}
+    return {
+        "action": "HOLD",
+        "score": score,
+        "confidence": avg_conf,
+        "reason": "below_floor",
+        "rule_ids": active_rules,
+    }
   if score >= cfg.min_weighted_score:
-    return {"action": "BUY", "score": score, "confidence": avg_conf, "reason": "weighted_buy", "rule_ids": active_rules}
+    return {
+        "action": "BUY",
+        "score": score,
+        "confidence": avg_conf,
+        "reason": "weighted_buy",
+        "rule_ids": active_rules,
+    }
   if score <= -cfg.min_weighted_score:
-    return {"action": "SELL", "score": score, "confidence": avg_conf, "reason": "weighted_sell", "rule_ids": active_rules}
-  return {"action": "HOLD", "score": score, "confidence": avg_conf, "reason": "neutral", "rule_ids": active_rules}
+    return {
+        "action": "SELL",
+        "score": score,
+        "confidence": avg_conf,
+        "reason": "weighted_sell",
+        "rule_ids": active_rules,
+    }
+  return {
+      "action": "HOLD",
+      "score": score,
+      "confidence": avg_conf,
+      "reason": "neutral",
+      "rule_ids": active_rules,
+  }
 
 
 def execute_if_approved(
@@ -968,13 +1040,24 @@ def execute_if_approved(
 
   consensus = evaluate_weighted_consensus(proposals, memory, cfg)
   if consensus["action"] == "HOLD":
-    return {"status": "HOLD", "reason": consensus["reason"], "pair": pair, "consensus": consensus}
+    return {
+        "status": "HOLD",
+        "reason": consensus["reason"],
+        "pair": pair,
+        "consensus": consensus,
+    }
 
   if len(memory.portfolio.positions) >= cfg.max_open_positions:
     return {"status": "SKIPPED", "reason": "max_open_positions", "pair": pair}
 
-  current_open_risk = sum(float(p.get("risk_budget_usd", 0.0)) for p in memory.portfolio.positions)
-  remaining_risk = max(0.0, memory.portfolio.equity_usd * cfg.max_total_open_risk_pct - current_open_risk)
+  current_open_risk = sum(
+      float(p.get("risk_budget_usd", 0.0)) for p in memory.portfolio.positions
+  )
+  remaining_risk = max(
+      0.0,
+      memory.portfolio.equity_usd * cfg.max_total_open_risk_pct
+      - current_open_risk,
+  )
   if remaining_risk <= 1.0:
     return {"status": "SKIPPED", "reason": "open_risk_cap", "pair": pair}
 
@@ -990,18 +1073,31 @@ def execute_if_approved(
     return {"status": "SKIPPED", "reason": "spread_too_wide", "pair": pair}
 
   conviction_mult = max(0.5, min(1.25, 0.5 + abs(consensus["score"])))
-  risk_budget_usd = min(memory.portfolio.equity_usd * cfg.base_risk_pct * conviction_mult, remaining_risk)
+  risk_budget_usd = min(
+      memory.portfolio.equity_usd * cfg.base_risk_pct * conviction_mult,
+      remaining_risk,
+  )
   usd_per_unit = compute_usd_per_price_unit(pair, spot_price)
-  units = max(100.0, round(risk_budget_usd / (stop_dist * max(usd_per_unit, 1e-8)), 2))
-  margin_needed = (units * spot_price * usd_per_unit) / max(cfg.leverage_factor, 1.0)
+  units = max(
+      100.0, round(risk_budget_usd / (stop_dist * max(usd_per_unit, 1e-8)), 2)
+  )
+  margin_needed = (units * spot_price * usd_per_unit) / max(
+      cfg.leverage_factor, 1.0
+  )
   if margin_needed > memory.portfolio.margin_available_usd:
     return {"status": "SKIPPED", "reason": "insufficient_margin", "pair": pair}
 
   side = consensus["action"]
   tp_dist = stop_dist * (cfg.tp_atr_mult / max(cfg.stop_atr_mult, 1e-6))
-  entry_price = spot_price + (spread_pips * pip_size if side == "BUY" else -spread_pips * pip_size)
-  stop_loss = entry_price - stop_dist if side == "BUY" else entry_price + stop_dist
-  take_profit = entry_price + tp_dist if side == "BUY" else entry_price - tp_dist
+  entry_price = spot_price + (
+      spread_pips * pip_size if side == "BUY" else -spread_pips * pip_size
+  )
+  stop_loss = (
+      entry_price - stop_dist if side == "BUY" else entry_price + stop_dist
+  )
+  take_profit = (
+      entry_price + tp_dist if side == "BUY" else entry_price - tp_dist
+  )
 
   pos = Position(
       position_id=f"pos_{int(time.time() * 1000)}_{pair}",
@@ -1021,8 +1117,13 @@ def execute_if_approved(
       agent_attribution={"consensus": consensus, "proposals": proposals},
   )
   memory.portfolio.positions.append(asdict(pos))
-  memory.portfolio.margin_used_usd = round(memory.portfolio.margin_used_usd + margin_needed, 2)
-  memory.portfolio.margin_available_usd = round(max(0.0, memory.portfolio.equity_usd - memory.portfolio.margin_used_usd), 2)
+  memory.portfolio.margin_used_usd = round(
+      memory.portfolio.margin_used_usd + margin_needed, 2
+  )
+  memory.portfolio.margin_available_usd = round(
+      max(0.0, memory.portfolio.equity_usd - memory.portfolio.margin_used_usd),
+      2,
+  )
   memory.portfolio.trade_history.append({
       "position_id": pos.position_id,
       "pair": pair,
@@ -1040,10 +1141,189 @@ def execute_if_approved(
   return {"status": "OPENED", "position": asdict(pos), "consensus": consensus}
 
 
+@dataclass
+class ProfessorLibraryState:
+  dynamic_sources: Dict[str, str] = field(default_factory=dict)
+  knowledge_entries: List[Dict[str, Any]] = field(default_factory=list)
+  commentator_checks: List[Dict[str, Any]] = field(default_factory=list)
+  open_questions: List[Dict[str, Any]] = field(default_factory=list)
+  answered_guidance: List[Dict[str, Any]] = field(default_factory=list)
+
+
+PROFIT_DECISION_AGENTS: Final[Tuple[str, ...]] = (
+    "ResearcherAgent",
+    "AnalystAgent",
+    "RiskManagerAgent",
+    "PortfolioManagerAgent",
+    "ExecutorAgent",
+)
+
+
+def ask_professor_question(
+    library: ProfessorLibraryState,
+    requester: str,
+    question: str,
+    pair: str = "",
+    regime: str = "ALL",
+    context: Optional[Dict[str, Any]] = None,
+) -> str:
+  q_id = f"q_{int(time.time() * 1000)}_{len(library.open_questions) + 1}"
+  library.open_questions.append({
+      "id": q_id,
+      "requester": requester,
+      "pair": pair,
+      "regime": regime,
+      "question": question.strip(),
+      "context": context or {},
+      "status": "OPEN",
+      "asked_at": utc_now(),
+  })
+  return q_id
+
+
+def professor_check_agents_understanding(
+    rotator: Optional[GeminiKeyRotator],
+    memory: EcosystemMemory,
+    store: DecentralizedStateStore,
+    library: ProfessorLibraryState,
+    recent_proposals: Optional[List[Dict[str, Any]]] = None,
+    market_context: Optional[Dict[str, Any]] = None,
+    use_llm: bool = True,
+) -> Dict[str, Any]:
+  """Checks every profit-decision agent to see if they need help understanding setups."""
+  proposals = (
+      recent_proposals
+      if recent_proposals is not None
+      else memory.agent_proposals[-10:]
+  )
+  by_agent: Dict[str, List[Dict[str, Any]]] = {
+      name: [] for name in PROFIT_DECISION_AGENTS
+  }
+  for item in proposals:
+    if not isinstance(item, dict):
+      continue
+    agent_name = str(item.get("agent") or item.get("role") or "")
+    if agent_name in by_agent:
+      by_agent[agent_name].append(item)
+
+  agents_needing_help: List[Dict[str, Any]] = []
+  for agent_name in PROFIT_DECISION_AGENTS:
+    items = by_agent[agent_name]
+    if not items:
+      agents_needing_help.append({
+          "agent": agent_name,
+          "reason": "no_recent_proposals",
+          "avg_confidence": 0.0,
+      })
+      continue
+    confs = [float(x.get("confidence", 0.25)) for x in items]
+    avg_conf = round(sum(confs) / len(confs), 3)
+    holds = sum(
+        1 for x in items if str(x.get("action", "HOLD")).upper() == "HOLD"
+    )
+    missing_rationale = sum(
+        1 for x in items if not str(x.get("rationale", "")).strip()
+    )
+    if avg_conf < 0.40 or holds == len(items) or missing_rationale > 0:
+      reasons: List[str] = []
+      if avg_conf < 0.40:
+        reasons.append(f"low_confidence({avg_conf})")
+      if holds == len(items):
+        reasons.append("all_recent_holds")
+      if missing_rationale > 0:
+        reasons.append("thin_rationale")
+      agents_needing_help.append({
+          "agent": agent_name,
+          "reason": ", ".join(reasons),
+          "avg_confidence": avg_conf,
+          "latest_sample": items[-1],
+      })
+
+  guidance_added = 0
+  for entry in agents_needing_help:
+    agent_name = str(entry["agent"])
+    reason = str(entry["reason"])
+    q_id = ask_professor_question(
+        library=library,
+        requester=agent_name,
+        question=(
+            f"Do you need help understanding current profit setups? Trigger: {reason}."
+        ),
+        regime=str((market_context or {}).get("regime", "ALL")),
+        context={"audit": entry, "market_context": market_context or {}},
+    )
+    guidance_text = (
+        f"Check {(market_context or {}).get('regime', 'current')} regime, 1H/4H "
+        f"bias, and risk/reward before defaulting to HOLD ({reason})."
+    )
+    if use_llm and rotator is not None and not SHUTDOWN_EVENT.is_set():
+      prompt = (
+          "You are the Professor mentoring a profit-decision trading agent.\n"
+          f"Agent needing help: {agent_name}\n"
+          f"Audit findings: {json.dumps(entry)}\n"
+          f"Market context: {json.dumps(market_context or {})}\n"
+          f"Active rules: {json.dumps(memory.learned_rules[-5:])}\n"
+          "Give concise, practical guidance in 1-2 short sentences. "
+          'Return ONLY JSON: {"guidance":"..."}'
+      )
+      try:
+        raw = generate_with_fallback(
+            rotator,
+            prompt=prompt,
+            system_instruction="Be a practical trading mentor. Output JSON only.",
+            temperature=0.2,
+            response_json=True,
+        )
+        parsed = parse_json_safe(raw, {})
+        llm_guidance = str(parsed.get("guidance", "")).strip()
+        if llm_guidance:
+          guidance_text = llm_guidance
+      except Exception as exc:
+        print(
+            f"[Professor Agent Check Warning] {agent_name}: {exc}", flush=True
+        )
+
+    for q in reversed(library.open_questions):
+      if q.get("id") == q_id:
+        q["status"] = "ANSWERED"
+        q["answered_at"] = utc_now()
+        break
+
+    library.answered_guidance.append({
+        "question_id": q_id,
+        "requester": agent_name,
+        "reason": reason,
+        "guidance": guidance_text,
+        "created_at": utc_now(),
+    })
+    library.answered_guidance = library.answered_guidance[-50:]
+    guidance_added += 1
+
+    rule_line = f"[PROF_MENTOR][{agent_name}] {guidance_text[:160]}"
+    if rule_line not in memory.learned_rules:
+      memory.learned_rules.append(rule_line)
+      memory.learned_rules = memory.learned_rules[-12:]
+
+  memory.module_telemetry["professor_agent_audit"] = {
+      "checked_agents": list(PROFIT_DECISION_AGENTS),
+      "flagged_agents": [a["agent"] for a in agents_needing_help],
+      "guidance_added": guidance_added,
+      "last_audit_utc": utc_now(),
+  }
+  memory.save(store, stage="PROFESSOR_AGENT_AUDIT")
+  return {
+      "checked_agents": list(PROFIT_DECISION_AGENTS),
+      "flagged_agents": [a["agent"] for a in agents_needing_help],
+      "guidance_added": guidance_added,
+  }
+
+
 def run_professor_learning_step(
     rotator: GeminiKeyRotator,
     memory: EcosystemMemory,
     store: DecentralizedStateStore,
+    library: Optional[ProfessorLibraryState] = None,
+    market_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
   prompt = (
       "You are the Professor review agent for a multi-agent FX bot.\n"
@@ -1053,7 +1333,9 @@ def run_professor_learning_step(
       '{"weight_deltas":{"AnalystAgent":0.0,"RiskManagerAgent":0.0,"PortfolioManagerAgent":0.0},'
       '"new_rules":[{"id":"R_...","regime":"ALL","rule":"short rule"}]}'
   )
-  raw = generate_with_fallback(rotator, prompt=prompt, temperature=0.2, response_json=True)
+  raw = generate_with_fallback(
+      rotator, prompt=prompt, temperature=0.2, response_json=True
+  )
   parsed = parse_json_safe(raw, {"weight_deltas": {}, "new_rules": []})
 
   deltas = parsed.get("weight_deltas") or {}
@@ -1071,14 +1353,138 @@ def run_professor_learning_step(
       continue
     rule_id = str(item.get("id") or f"R_{int(time.time())}_{idx}")
     regime_tag = str(item.get("regime") or "ALL").upper()
-    memory.rule_ledger[rule_id] = {"rule": rule_text, "regime": regime_tag, "active": True}
+    memory.rule_ledger[rule_id] = {
+        "rule": rule_text,
+        "regime": regime_tag,
+        "active": True,
+    }
     formatted = f"[{rule_id}][{regime_tag}] {rule_text}"
     if formatted not in memory.learned_rules:
       memory.learned_rules.append(formatted)
 
   memory.learned_rules = memory.learned_rules[-12:]
   memory.save(store, stage="PROFESSOR_UPDATED")
-  return {"agent_weights": dict(memory.agent_weights), "learned_rules": list(memory.learned_rules)}
+
+  if library is not None:
+    professor_check_agents_understanding(
+        rotator=rotator,
+        memory=memory,
+        store=store,
+        library=library,
+        market_context=market_context,
+        use_llm=True,
+    )
+
+  return {
+      "agent_weights": dict(memory.agent_weights),
+      "learned_rules": list(memory.learned_rules),
+  }
+
+
+def professor_absorb_and_answer_tick(
+    rotator: Optional[GeminiKeyRotator],
+    memory: EcosystemMemory,
+    store: DecentralizedStateStore,
+    library: ProfessorLibraryState,
+    headlines: Optional[List[str]] = None,
+    price_context: Optional[Dict[str, Any]] = None,
+    use_llm: bool = True,
+) -> Dict[str, Any]:
+  pending = [q for q in library.open_questions if q.get("status") == "OPEN"]
+  if not pending and not headlines:
+    return {"answered": 0, "library_size": len(library.knowledge_entries)}
+
+  q_to_answer = pending[0] if pending else None
+  top_headlines = (headlines or [])[:10]
+  entry: Dict[str, Any] = {
+      "timestamp": utc_now(),
+      "sources_count": len(SOURCES_40) + len(library.dynamic_sources),
+      "headlines_sampled": top_headlines[:5],
+      "price_context": price_context or {},
+  }
+
+  if use_llm and rotator is not None and not SHUTDOWN_EVENT.is_set():
+    prompt = (
+        "You are the Professor living library and mentor for an FX trading bot.\n"
+        f"Total sources: {len(SOURCES_40) + len(library.dynamic_sources)}\n"
+        f"Recent headlines: {json.dumps(top_headlines)}\n"
+        f"Market context: {json.dumps(price_context or {})}\n"
+        f"Pending question: {json.dumps(q_to_answer)}\n"
+        'Return ONLY JSON: {"knowledge_note":"...","commentator_verdict":"SUPPORTED|MIXED|UNVERIFIED|CONTRASTED","answer_for_agent":"...","rule_tag":"ALL"}'
+    )
+    try:
+      raw = generate_with_fallback(
+          rotator, prompt=prompt, temperature=0.25, response_json=True
+      )
+      parsed = parse_json_safe(raw, {})
+      note = str(parsed.get("knowledge_note", "")).strip()
+      verdict = str(parsed.get("commentator_verdict", "UNVERIFIED")).upper()
+      answer = str(parsed.get("answer_for_agent", "")).strip()
+      rule_tag = str(parsed.get("rule_tag", "ALL")).upper()
+
+      if note:
+        entry["note"] = note
+        library.knowledge_entries.append(entry)
+        library.knowledge_entries = library.knowledge_entries[-100:]
+      if top_headlines:
+        library.commentator_checks.append({
+            "timestamp": utc_now(),
+            "headline": top_headlines[0],
+            "verdict": verdict,
+        })
+        library.commentator_checks = library.commentator_checks[-100:]
+      if q_to_answer is not None and answer:
+        q_to_answer["status"] = "ANSWERED"
+        q_to_answer["answered_at"] = utc_now()
+        library.answered_guidance.append({
+            "question_id": q_to_answer["id"],
+            "requester": q_to_answer["requester"],
+            "question": q_to_answer["question"],
+            "answer": answer,
+            "created_at": utc_now(),
+        })
+        library.answered_guidance = library.answered_guidance[-50:]
+        formatted = f"[PROF_QA][{rule_tag}] {answer[:180]}"
+        if formatted not in memory.learned_rules:
+          memory.learned_rules.append(formatted)
+          memory.learned_rules = memory.learned_rules[-12:]
+    except Exception as exc:
+      print(f"[Professor Library Warning] {exc}", flush=True)
+
+  memory.save(store, stage="PROFESSOR_LIBRARY_TICK")
+  return {
+      "answered": (
+          1 if (q_to_answer and q_to_answer.get("status") == "ANSWERED") else 0
+      ),
+      "library_size": len(library.knowledge_entries),
+  }
+
+
+def start_professor_background_worker(
+    rotator: Optional[GeminiKeyRotator],
+    memory: EcosystemMemory,
+    store: DecentralizedStateStore,
+    library: ProfessorLibraryState,
+    interval_sec: int = PROFESSOR_LIBRARY_INTERVAL_SEC,
+    use_llm: bool = True,
+) -> threading.Thread:
+  def _worker() -> None:
+    while not SHUTDOWN_EVENT.is_set():
+      try:
+        professor_absorb_and_answer_tick(
+            rotator=rotator,
+            memory=memory,
+            store=store,
+            library=library,
+            use_llm=use_llm,
+        )
+      except Exception as exc:
+        print(f"[Professor Thread Warning] {exc}", flush=True)
+      _interruptible_sleep(interval_sec)
+
+  t = threading.Thread(target=_worker, name="ProfessorLibraryThread", daemon=True)
+  t.start()
+  return t
 
 
 def fast_monitor_tick(
@@ -1124,7 +1530,9 @@ def fast_monitor_tick(
           else (entry - exit_price) * units * usd_per_unit
       )
       memory.portfolio.cash_usd = round(memory.portfolio.cash_usd + realized, 2)
-      memory.portfolio.daily_realized_pnl = round(memory.portfolio.daily_realized_pnl + realized, 2)
+      memory.portfolio.daily_realized_pnl = round(
+          memory.portfolio.daily_realized_pnl + realized, 2
+      )
       reclaimed_margin += float(pos.get("risk_budget_usd", 0.0)) * 5.0
       closed.append({
           "position_id": pos.get("position_id"),
@@ -1148,10 +1556,15 @@ def fast_monitor_tick(
         max(0.0, memory.portfolio.margin_used_usd - reclaimed_margin), 2
     )
 
-  memory.portfolio.equity_usd = round(memory.portfolio.cash_usd + unrealized_pnl, 2)
-  memory.portfolio.peak_equity_usd = max(memory.portfolio.peak_equity_usd, memory.portfolio.equity_usd)
+  memory.portfolio.equity_usd = round(
+      memory.portfolio.cash_usd + unrealized_pnl, 2
+  )
+  memory.portfolio.peak_equity_usd = max(
+      memory.portfolio.peak_equity_usd, memory.portfolio.equity_usd
+  )
   memory.portfolio.margin_available_usd = round(
-      max(0.0, memory.portfolio.equity_usd - memory.portfolio.margin_used_usd), 2
+      max(0.0, memory.portfolio.equity_usd - memory.portfolio.margin_used_usd),
+      2,
   )
   store.publish_heartbeat(
       liveness=True,
@@ -1170,7 +1583,9 @@ def fast_monitor_tick(
   }
 
 
-def install_graceful_shutdown_handlers(on_shutdown: Optional[Callable[[], None]] = None) -> None:
+def install_graceful_shutdown_handlers(
+    on_shutdown: Optional[Callable[[], None]] = None,
+) -> None:
   def _handle_sig(signum: int, _frame: Any) -> None:
     print(f"[Shutdown] Signal {signum} received; exiting cleanly...", flush=True)
     SHUTDOWN_EVENT.set()
@@ -1192,12 +1607,21 @@ def run_agent_loop(
   watchlist = pairs or ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
   store = DecentralizedStateStore(namespace="live", fallback_file=MEMORY_FILE)
   memory = EcosystemMemory.load(store)
+  library = ProfessorLibraryState()
   classifier = RegimeClassificationModule()
   cfg = TradeExecutionConfig()
   rotator = get_gemini_rotator() if enable_llm else None
 
   install_graceful_shutdown_handlers(
       lambda: (memory.save(store, stage="SHUTDOWN"), store.close_connections())
+  )
+  start_professor_background_worker(
+      rotator=rotator,
+      memory=memory,
+      store=store,
+      library=library,
+      interval_sec=PROFESSOR_LIBRARY_INTERVAL_SEC,
+      use_llm=enable_llm,
   )
 
   last_fast_ts = 0.0
@@ -1217,12 +1641,15 @@ def run_agent_loop(
 
     if now_mono - last_debate_ts >= FULL_DEBATE_INTERVAL_SEC:
       last_debate_ts = now_mono
+      last_regime: Dict[str, Any] = {}
       for pair in watchlist:
         if SHUTDOWN_EVENT.is_set():
           break
+        # Pass your live df_1h, df_4h, df_15m DataFrames and live headlines here
         regime_info = classifier.classify_multi_timeframe(
             pair=pair, df_1h=None, df_4h=None, df_15m=None
         )
+        last_regime = regime_info
         inv = investigate_uncertain_market(
             rotator=rotator,
             memory=memory,
@@ -1239,11 +1666,21 @@ def run_agent_loop(
             proposals=inv["proposals"],
             cfg=cfg,
         )
-        print(f"[Cycle] {pair} -> {outcome.get('status')} ({outcome.get('reason', '')})", flush=True)
+        print(
+            f"[Cycle] {pair} -> {outcome.get('status')}"
+            f" ({outcome.get('reason', '')})",
+            flush=True,
+        )
 
       if enable_llm and rotator is not None:
         try:
-          run_professor_learning_step(rotator, memory, store)
+          run_professor_learning_step(
+              rotator,
+              memory,
+              store,
+              library=library,
+              market_context=last_regime,
+          )
         except Exception as exc:
           print(f"[Professor Warning] {exc}", flush=True)
 
