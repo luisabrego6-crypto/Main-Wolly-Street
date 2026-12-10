@@ -32,17 +32,18 @@ except Exception:
 
 from google import genai
 from google.genai import types
+from google.oauth2 import service_account
 import pandas as pd
 import requests
 
-BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V12-SHUTDOWN-FIX"
+BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V13-VERTEX-AI"
 FAST_MONITOR_INTERVAL_SEC: Final[int] = 60
 FULL_DEBATE_INTERVAL_SEC: Final[int] = 900
 SHUTDOWN_EVENT = threading.Event()
 
 
 # ==============================================================================
-# 1. MULTI-KEY CLIENT POOL & GEMINI 4 MODEL CONFIGURATION (429/503 KEY ROTATION)
+# 1. VERTEX AI CLIENT POOL & GEMINI 4 MODEL CONFIGURATION
 # ==============================================================================
 MODEL_CANDIDATES: Final[List[str]] = [
     "gemini-4-carbon",
@@ -55,6 +56,10 @@ ALLOWED_GEMINI_4_MODELS: Final[Tuple[str, ...]] = (
     "gemini-4-neon",
     "gemini-4-hydrogen",
 )
+
+VERTEX_SCOPES: Final[List[str]] = [
+    "https://www.googleapis.com/auth/cloud-platform",
+]
 
 _DISCOVERED_MODELS: Optional[List[str]] = None
 
@@ -85,101 +90,114 @@ def _interruptible_sleep(seconds: float) -> None:
     SHUTDOWN_EVENT.wait(timeout=min(1.0, remaining))
 
 
-class GeminiKeyRotator:
-  """Discovers all Gemini API keys in Railway env vars and rotates across them on 429/503."""
+def _load_vertex_credentials_and_project() -> Tuple[service_account.Credentials, str]:
+  """Loads service account credentials and GCP project ID from Railway GOOGLE JSON."""
+  raw_json = _clean_secret(
+      os.environ.get("GOOGLE")
+      or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS_JSON")
+  )
+
+  if raw_json:
+    try:
+      info = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+      raise RuntimeError(
+          f"Invalid JSON in GOOGLE environment variable: {exc}"
+      ) from exc
+
+    if not isinstance(info, dict) or not info.get("client_email"):
+      raise RuntimeError(
+          "GOOGLE environment variable does not contain a valid service account JSON object."
+      )
+
+    creds = service_account.Credentials.from_service_account_info(
+        info, scopes=VERTEX_SCOPES
+    )
+    project_id = (
+        _clean_secret(os.environ.get("GOOGLE_CLOUD_PROJECT"))
+        or _clean_secret(os.environ.get("VERTEX_PROJECT"))
+        or str(info.get("project_id", "")).strip()
+    )
+    if not project_id:
+      raise RuntimeError(
+          "Missing Google Cloud project ID in GOOGLE JSON and GOOGLE_CLOUD_PROJECT."
+      )
+    return creds, project_id
+
+  creds_path = _clean_secret(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"))
+  if creds_path and os.path.exists(creds_path):
+    creds = service_account.Credentials.from_service_account_file(
+        creds_path, scopes=VERTEX_SCOPES
+    )
+    with open(creds_path, "r", encoding="utf-8") as f:
+      info = json.load(f)
+    project_id = (
+        _clean_secret(os.environ.get("GOOGLE_CLOUD_PROJECT"))
+        or _clean_secret(os.environ.get("VERTEX_PROJECT"))
+        or str(info.get("project_id", "")).strip()
+    )
+    if not project_id:
+      raise RuntimeError(
+          "Missing Google Cloud project ID in credential file and GOOGLE_CLOUD_PROJECT."
+      )
+    return creds, project_id
+
+  visible_vars = sorted(
+      [k for k in os.environ.keys() if not k.startswith("RAILWAY_")]
+  )
+  raise RuntimeError(
+      "Missing Vertex AI service account credentials. Set GOOGLE (service account JSON)"
+      f" in Railway Variables. Visible non-system variables: {visible_vars}"
+  )
+
+
+class VertexAIClientPool:
+  """Initializes GenAI Vertex AI client using service account credentials from env."""
 
   def __init__(self) -> None:
-    self.keys: List[Tuple[str, str]] = self._discover_all_keys()
-    if not self.keys:
-      visible_vars = sorted(
-          [k for k in os.environ.keys() if not k.startswith("RAILWAY_")]
-      )
-      raise RuntimeError(
-          "Missing Gemini API keys in container environment. Visible non-system"
-          f" variables: {visible_vars}. Add GOOGLE_API_KEY (and optional"
-          " GOOGLE_API_KEY_2, etc.) in Railway Variables and click Deploy."
-      )
-    self._clients: List[Tuple[str, genai.Client]] = [
-        (label, genai.Client(api_key=key)) for label, key in self.keys
-    ]
-    self._index: int = 0
+    self.credentials, self.project_id = _load_vertex_credentials_and_project()
+    self.location = (
+        _clean_secret(os.environ.get("GOOGLE_CLOUD_LOCATION"))
+        or _clean_secret(os.environ.get("VERTEX_LOCATION"))
+        or "us-central1"
+    )
+    self.client = genai.Client(
+        vertexai=True,
+        project=self.project_id,
+        location=self.location,
+        credentials=self.credentials,
+    )
+    self._call_index: int = 0
     print(
-        f"[Auth] Loaded {len(self._clients)} Gemini API key(s) for rotation:"
-        f" {[label for label, _ in self._clients]}",
+        f"[Auth] Initialized Vertex AI client | project={self.project_id}"
+        f" | location={self.location} | sa={self.credentials.service_account_email}",
         flush=True,
     )
 
-  def _discover_all_keys(self) -> List[Tuple[str, str]]:
-    found: List[Tuple[str, str]] = []
-    seen_values = set()
-
-    def _add_candidate(label: str, raw_val: Optional[str]) -> None:
-      cleaned = _clean_secret(raw_val)
-      if not cleaned:
-        return
-      parts = [p.strip().strip('"').strip("'") for p in cleaned.split(",")]
-      for idx, part in enumerate(parts):
-        if part and part not in seen_values:
-          seen_values.add(part)
-          tag = label if len(parts) == 1 else f"{label}[{idx + 1}]"
-          found.append((tag, part))
-
-    base_prefixes = (
-        "GOOGLE_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_GEMINI_API_KEY",
-        "GENAI_API_KEY",
-        "GOOGLE_API_KEYS",
-        "GEMINI_API_KEYS",
-    )
-    for base in base_prefixes:
-      _add_candidate(base, os.environ.get(base))
-      for i in range(1, 21):
-        _add_candidate(f"{base}_{i}", os.environ.get(f"{base}_{i}"))
-
-    for env_name in sorted(os.environ.keys()):
-      upper_name = env_name.upper().strip()
-      if upper_name.startswith("RAILWAY_"):
-        continue
-      raw_val = _clean_secret(os.environ.get(env_name))
-      if not raw_val:
-        continue
-      if raw_val.startswith("AIza") or (
-          ("GEMINI" in upper_name or "GOOGLE" in upper_name)
-          and "KEY" in upper_name
-      ):
-        _add_candidate(env_name, raw_val)
-
-    return found
-
-  @property
-  def primary_client(self) -> genai.Client:
-    return self._clients[0][1]
-
-  def iter_clients_round_robin(self) -> List[Tuple[str, genai.Client]]:
-    total = len(self._clients)
-    start = self._index % total
-    self._index = (self._index + 1) % total
-    return [self._clients[(start + offset) % total] for offset in range(total)]
+  def next_client(self) -> Tuple[str, genai.Client]:
+    self._call_index += 1
+    return f"vertex:{self.project_id}:{self.location}", self.client
 
 
-def get_gemini_rotator() -> GeminiKeyRotator:
-  return GeminiKeyRotator()
+def get_gemini_rotator() -> VertexAIClientPool:
+  return VertexAIClientPool()
 
 
-def _get_active_model_list(rotator: GeminiKeyRotator) -> List[str]:
-  """Verifies active Gemini 4 models against the API while strictly excluding deprecated/older models."""
+def _get_active_model_list(rotator: VertexAIClientPool) -> List[str]:
+  """Verifies active Gemini 4 models on Vertex AI while keeping strict Gemini 4 allowlist."""
   global _DISCOVERED_MODELS
   if _DISCOVERED_MODELS is not None:
     return _DISCOVERED_MODELS
 
   available_on_api = set()
   try:
-    for m in rotator.primary_client.models.list():
+    for m in rotator.client.models.list():
       name = getattr(m, "name", "") or ""
-      short_name = name.replace("models/", "").strip()
+      short_name = name.split("/")[-1].strip()
       actions = getattr(m, "supported_actions", []) or []
-      if short_name in ALLOWED_GEMINI_4_MODELS and "generateContent" in actions:
+      if short_name in ALLOWED_GEMINI_4_MODELS and (
+          not actions or "generateContent" in actions
+      ):
         available_on_api.add(short_name)
   except Exception as exc:
     print(f"[Model Discovery Note] {exc}", flush=True)
@@ -190,7 +208,7 @@ def _get_active_model_list(rotator: GeminiKeyRotator) -> List[str]:
     active = list(MODEL_CANDIDATES)
 
   _DISCOVERED_MODELS = active
-  print(f"[Models Active - Gemini 4 Only] {active}", flush=True)
+  print(f"[Models Active - Vertex AI] {active}", flush=True)
   return active
 
 
@@ -211,7 +229,7 @@ def _is_rate_or_transient_error(exc: Exception) -> bool:
 
 
 def generate_with_fallback(
-    rotator: GeminiKeyRotator,
+    rotator: VertexAIClientPool,
     prompt: str,
     system_instruction: Optional[str] = None,
     temperature: float = 0.2,
@@ -228,49 +246,44 @@ def generate_with_fallback(
   for model_name in models:
     if SHUTDOWN_EVENT.is_set():
       raise RuntimeError("Shutdown requested during model generation.")
-    rotated_clients = rotator.iter_clients_round_robin()
-    for key_label, client in rotated_clients:
-      if SHUTDOWN_EVENT.is_set():
-        raise RuntimeError("Shutdown requested during model generation.")
-      try:
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=config,
-        )
-        if response and response.text:
-          return response.text.strip()
-      except Exception as exc:
-        last_error = exc
-        err_str = str(exc)
-        if _is_rate_or_transient_error(exc):
-          print(
-              f"[Key Rotate] {key_label} hit 429/503 on {model_name} — switching"
-              " to next key...",
-              flush=True,
-          )
-          _interruptible_sleep(0.5)
-          continue
-        if (
-            "404" in err_str
-            or "NOT_FOUND" in err_str.upper()
-            or "PERMISSION_DENIED" in err_str.upper()
-            or "403" in err_str
-        ):
-          print(
-              f"[Model Skip] {model_name} unavailable on {key_label} ({exc}) —"
-              " stepping to next Gemini 4 model...",
-              flush=True,
-          )
-          break
+    label, client = rotator.next_client()
+    try:
+      response = client.models.generate_content(
+          model=model_name,
+          contents=prompt,
+          config=config,
+      )
+      if response and response.text:
+        return response.text.strip()
+    except Exception as exc:
+      last_error = exc
+      err_str = str(exc)
+      if _is_rate_or_transient_error(exc):
         print(
-            f"[Fallback warning] {key_label} / {model_name} failed: {exc}",
+            f"[Vertex Quota/Retry] {label} hit 429/503 on {model_name} — backing off briefly...",
+            flush=True,
+        )
+        _interruptible_sleep(1.5)
+        continue
+      if (
+          "404" in err_str
+          or "NOT_FOUND" in err_str.upper()
+          or "PERMISSION_DENIED" in err_str.upper()
+          or "403" in err_str
+      ):
+        print(
+            f"[Model Skip] {model_name} unavailable in {label} ({exc}) — stepping to next Gemini 4 model...",
             flush=True,
         )
         continue
+      print(
+          f"[Fallback warning] {label} / {model_name} failed: {exc}",
+          flush=True,
+      )
+      continue
 
   raise RuntimeError(
-      f"All Gemini 4 keys and model attempts failed. Last error: {last_error}"
+      f"All Vertex AI model attempts failed. Last error: {last_error}"
   )
 
 
@@ -925,7 +938,7 @@ class ExogenousNewsSentimentEngine:
       "trading halted",
   )
 
-  def __init__(self, rotator: GeminiKeyRotator) -> None:
+  def __init__(self, rotator: VertexAIClientPool) -> None:
     self.rotator = rotator
 
   def evaluate_shock_filter(
@@ -1144,7 +1157,7 @@ class AlphaAttributionEngine:
 class ProfessorAgent:
   """Offline EOD mentor that prunes underperforming rules, normalizes weights, and refines policy."""
 
-  def __init__(self, rotator: GeminiKeyRotator, memory: EcosystemMemory) -> None:
+  def __init__(self, rotator: VertexAIClientPool, memory: EcosystemMemory) -> None:
     self.rotator = rotator
     self.memory = memory
 
@@ -1737,7 +1750,7 @@ class ResearcherAgent:
 class AnalystAgent:
   """Adaptive thesis generator using multi-timeframe indicators (4H/1H/15M) & regime edge."""
 
-  def __init__(self, rotator: GeminiKeyRotator, memory: EcosystemMemory) -> None:
+  def __init__(self, rotator: VertexAIClientPool, memory: EcosystemMemory) -> None:
     self.rotator = rotator
     self.memory = memory
 
@@ -2198,7 +2211,7 @@ class PortfolioManagerAgent:
 class ConsensusDebateNode:
   """Reconciles independent votes from Analyst, Risk Manager, Correlation Guard & PM."""
 
-  def __init__(self, rotator: GeminiKeyRotator, memory: EcosystemMemory) -> None:
+  def __init__(self, rotator: VertexAIClientPool, memory: EcosystemMemory) -> None:
     self.rotator = rotator
     self.memory = memory
 
@@ -2576,7 +2589,7 @@ class AgentSelfAuditOrchestrator:
 
   def __init__(
       self,
-      rotator: GeminiKeyRotator,
+      rotator: VertexAIClientPool,
       memory: EcosystemMemory,
       store: DecentralizedStateStore,
   ) -> None:
@@ -2878,7 +2891,7 @@ class DiscordEODReporter:
 # 11. MULTI-AGENT STATE GRAPH & FAST POSITION MONITOR
 # ==============================================================================
 def run_agent_graph_cycle(
-    rotator: GeminiKeyRotator,
+    rotator: VertexAIClientPool,
     store: DecentralizedStateStore,
     market_state: Dict[str, Any],
     pairs: List[str],
@@ -3046,7 +3059,7 @@ def monitor_open_positions_fast(
   quotes: Dict[str, Dict[str, float]] = {}
   live_prices = dict(last_prices)
 
-  if broker is not None:
+  if not is_shadow and broker is not None:
     try:
       quotes = broker.get_live_quotes(pairs)
       for p, q in quotes.items():
@@ -3153,139 +3166,4 @@ if __name__ == "__main__":
     )
     print("[Broker] Live OANDA v20 connector active.", flush=True)
 
-  _register_shutdown_handler(active_broker, live_store, shadow_store)
-  key_rotator = get_gemini_rotator()
-  target_pairs = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
-  cycle_num = 1
-
-  while not SHUTDOWN_EVENT.is_set():
-    try:
-      live_store.publish_heartbeat(
-          liveness=True,
-          readiness=True,
-          cycle_stage="LOOP_TICK",
-          max_expected_delay_sec=300,
-      )
-
-      if is_forex_market_closed():
-        print(
-            "[Market Closed] Weekend pause active. Sleeping 30m...", flush=True
-        )
-        live_store.publish_heartbeat(
-            liveness=True,
-            readiness=True,
-            cycle_stage="WEEKEND_SLEEP",
-            max_expected_delay_sec=1920,
-        )
-        _interruptible_sleep(1800)
-        continue
-
-      print(f"\n================ CYCLE {cycle_num} ================", flush=True)
-      researcher = ResearcherAgent(
-          RegimeClassificationModule(),
-          ExogenousNewsSentimentEngine(key_rotator),
-          broker=active_broker,
-      )
-
-      live_store.publish_heartbeat(
-          liveness=True,
-          readiness=True,
-          cycle_stage="RESEARCHING",
-          max_expected_delay_sec=300,
-      )
-      shared_market_state = researcher.gather_market_state(target_pairs)
-      if SHUTDOWN_EVENT.is_set():
-        break
-
-      shadow_mem = run_agent_graph_cycle(
-          rotator=key_rotator,
-          store=shadow_store,
-          market_state=shared_market_state,
-          pairs=target_pairs,
-          broker=None,
-          is_shadow=True,
-      )
-      if SHUTDOWN_EVENT.is_set():
-        break
-
-      live_mem = run_agent_graph_cycle(
-          rotator=key_rotator,
-          store=live_store,
-          market_state=shared_market_state,
-          pairs=target_pairs,
-          broker=active_broker,
-          is_shadow=False,
-          shadow_equity_ref=shadow_mem.portfolio.equity_usd,
-      )
-      if SHUTDOWN_EVENT.is_set():
-        break
-
-      print(
-          f"[Benchmark] Live Equity=${live_mem.portfolio.equity_usd} vs"
-          f" Shadow Control Equity=${shadow_mem.portfolio.equity_usd}",
-          flush=True,
-      )
-
-      elapsed = 0
-      while elapsed < FULL_DEBATE_INTERVAL_SEC and not SHUTDOWN_EVENT.is_set():
-        if is_forex_market_closed():
-          break
-
-        live_open = len(live_mem.portfolio.positions)
-        shadow_open = len(shadow_mem.portfolio.positions)
-        has_open = (live_open + shadow_open) > 0
-        sleep_step = (
-            FAST_MONITOR_INTERVAL_SEC if has_open else FULL_DEBATE_INTERVAL_SEC
-        )
-
-        live_store.publish_heartbeat(
-            liveness=True,
-            readiness=True,
-            cycle_stage="FAST_MONITOR_SLEEP" if has_open else "SLEEPING",
-            open_positions_count=live_open,
-            max_expected_delay_sec=sleep_step + 120,
-        )
-        _interruptible_sleep(sleep_step)
-        elapsed += sleep_step
-
-        if (
-            not SHUTDOWN_EVENT.is_set()
-            and elapsed < FULL_DEBATE_INTERVAL_SEC
-            and has_open
-        ):
-          if live_open > 0:
-            monitor_open_positions_fast(
-                store=live_store,
-                pairs=target_pairs,
-                last_regimes=shared_market_state["regimes"],
-                last_prices=shared_market_state["prices"],
-                broker=active_broker,
-                is_shadow=False,
-            )
-            live_mem = EcosystemMemory.load(live_store)
-          if shadow_open > 0:
-            monitor_open_positions_fast(
-                store=shadow_store,
-                pairs=target_pairs,
-                last_regimes=shared_market_state["regimes"],
-                last_prices=shared_market_state["prices"],
-                broker=active_broker,
-                is_shadow=True,
-            )
-            shadow_mem = EcosystemMemory.load(shadow_store)
-
-      cycle_num += 1
-
-    except Exception as exc:
-      if SHUTDOWN_EVENT.is_set():
-        break
-      live_store.publish_heartbeat(
-          liveness=True,
-          readiness=False,
-          cycle_stage="ERROR_RECOVERY",
-          max_expected_delay_sec=180,
-      )
-      print(f"[Worker Error] {exc} — retrying in 60s...", flush=True)
-      _interruptible_sleep(60)
-
-  print("[Shutdown] main.py exited cleanly.", flush=True)
+  _register_shutdown_handler
