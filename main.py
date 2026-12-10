@@ -36,7 +36,7 @@ from google.oauth2 import service_account
 import pandas as pd
 import requests
 
-BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V13-VERTEX-AI"
+BUILD_TAG: Final[str] = "MAIN-WOLLY-STREET-V14-VERTEX-SHUTDOWN-FIX"
 FAST_MONITOR_INTERVAL_SEC: Final[int] = 60
 FULL_DEBATE_INTERVAL_SEC: Final[int] = 900
 SHUTDOWN_EVENT = threading.Event()
@@ -258,6 +258,8 @@ def generate_with_fallback(
     except Exception as exc:
       last_error = exc
       err_str = str(exc)
+      if SHUTDOWN_EVENT.is_set():
+        raise RuntimeError("Shutdown requested during model generation.") from exc
       if _is_rate_or_transient_error(exc):
         print(
             f"[Vertex Quota/Retry] {label} hit 429/503 on {model_name} — backing off briefly...",
@@ -3104,6 +3106,43 @@ def is_forex_market_closed() -> bool:
   )
 
 
+_CLEANUP_LOCK = threading.Lock()
+_CLEANUP_DONE = False
+
+
+def _close_resources_safely(
+    broker: Optional[LiveBrokerConnector],
+    live_store: DecentralizedStateStore,
+    shadow_store: DecentralizedStateStore,
+) -> None:
+  global _CLEANUP_DONE
+  with _CLEANUP_LOCK:
+    if _CLEANUP_DONE:
+      return
+    _CLEANUP_DONE = True
+
+  if (
+      broker is not None
+      and os.environ.get("FLATTEN_ON_SHUTDOWN", "false").lower() == "true"
+  ):
+    try:
+      broker.close_all_positions()
+    except Exception as exc:
+      print(f"[Shutdown Flatten Warning] {exc}", flush=True)
+
+  if broker is not None:
+    try:
+      broker.close_session()
+    except Exception as exc:
+      print(f"[Shutdown Broker Close Warning] {exc}", flush=True)
+
+  for store_name, st in (("live", live_store), ("shadow", shadow_store)):
+    try:
+      st.close_connections()
+    except Exception as exc:
+      print(f"[Shutdown {store_name} Store Warning] {exc}", flush=True)
+
+
 def _register_shutdown_handler(
     broker: Optional[LiveBrokerConnector],
     live_store: DecentralizedStateStore,
@@ -3114,28 +3153,14 @@ def _register_shutdown_handler(
       return
     SHUTDOWN_EVENT.set()
     print(
-        f"[Shutdown] Signal {signum} received — flushing state and exiting"
-        " cleanly...",
+        f"[Shutdown] Signal {signum} received — stopping loops and cleaning up...",
         flush=True,
     )
-    try:
-      live_store.publish_heartbeat(
-          liveness=False, readiness=False, cycle_stage="SHUTTING_DOWN"
-      )
-    except Exception:
-      pass
-    if (
-        broker is not None
-        and os.environ.get("FLATTEN_ON_SHUTDOWN", "false").lower() == "true"
-    ):
-      try:
-        broker.close_all_positions()
-      except Exception as exc:
-        print(f"[Shutdown Flatten Warning] {exc}", flush=True)
-    if broker is not None:
-      broker.close_session()
-    live_store.close_connections()
-    shadow_store.close_connections()
+    threading.Thread(
+        target=_close_resources_safely,
+        args=(broker, live_store, shadow_store),
+        daemon=True,
+    ).start()
 
   signal.signal(signal.SIGTERM, _handle_signal)
   signal.signal(signal.SIGINT, _handle_signal)
@@ -3166,4 +3191,140 @@ if __name__ == "__main__":
     )
     print("[Broker] Live OANDA v20 connector active.", flush=True)
 
-  _register_shutdown_handler
+  _register_shutdown_handler(active_broker, live_store, shadow_store)
+  key_rotator = get_gemini_rotator()
+  target_pairs = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
+  cycle_num = 1
+
+  while not SHUTDOWN_EVENT.is_set():
+    try:
+      live_store.publish_heartbeat(
+          liveness=True,
+          readiness=True,
+          cycle_stage="LOOP_TICK",
+          max_expected_delay_sec=300,
+      )
+
+      if is_forex_market_closed():
+        print(
+            "[Market Closed] Weekend pause active. Sleeping 30m...", flush=True
+        )
+        live_store.publish_heartbeat(
+            liveness=True,
+            readiness=True,
+            cycle_stage="WEEKEND_SLEEP",
+            max_expected_delay_sec=1920,
+        )
+        _interruptible_sleep(1800)
+        continue
+
+      print(f"\n================ CYCLE {cycle_num} ================", flush=True)
+      researcher = ResearcherAgent(
+          RegimeClassificationModule(),
+          ExogenousNewsSentimentEngine(key_rotator),
+          broker=active_broker,
+      )
+
+      live_store.publish_heartbeat(
+          liveness=True,
+          readiness=True,
+          cycle_stage="RESEARCHING",
+          max_expected_delay_sec=300,
+      )
+      shared_market_state = researcher.gather_market_state(target_pairs)
+      if SHUTDOWN_EVENT.is_set():
+        break
+
+      shadow_mem = run_agent_graph_cycle(
+          rotator=key_rotator,
+          store=shadow_store,
+          market_state=shared_market_state,
+          pairs=target_pairs,
+          broker=None,
+          is_shadow=True,
+      )
+      if SHUTDOWN_EVENT.is_set():
+        break
+
+      live_mem = run_agent_graph_cycle(
+          rotator=key_rotator,
+          store=live_store,
+          market_state=shared_market_state,
+          pairs=target_pairs,
+          broker=active_broker,
+          is_shadow=False,
+          shadow_equity_ref=shadow_mem.portfolio.equity_usd,
+      )
+      if SHUTDOWN_EVENT.is_set():
+        break
+
+      print(
+          f"[Benchmark] Live Equity=${live_mem.portfolio.equity_usd} vs"
+          f" Shadow Control Equity=${shadow_mem.portfolio.equity_usd}",
+          flush=True,
+      )
+
+      elapsed = 0
+      while elapsed < FULL_DEBATE_INTERVAL_SEC and not SHUTDOWN_EVENT.is_set():
+        if is_forex_market_closed():
+          break
+
+        live_open = len(live_mem.portfolio.positions)
+        shadow_open = len(shadow_mem.portfolio.positions)
+        has_open = (live_open + shadow_open) > 0
+        sleep_step = (
+            FAST_MONITOR_INTERVAL_SEC if has_open else FULL_DEBATE_INTERVAL_SEC
+        )
+
+        live_store.publish_heartbeat(
+            liveness=True,
+            readiness=True,
+            cycle_stage="FAST_MONITOR_SLEEP" if has_open else "SLEEPING",
+            open_positions_count=live_open,
+            max_expected_delay_sec=sleep_step + 120,
+        )
+        _interruptible_sleep(sleep_step)
+        elapsed += sleep_step
+
+        if (
+            not SHUTDOWN_EVENT.is_set()
+            and elapsed < FULL_DEBATE_INTERVAL_SEC
+            and has_open
+        ):
+          if live_open > 0:
+            monitor_open_positions_fast(
+                store=live_store,
+                pairs=target_pairs,
+                last_regimes=shared_market_state["regimes"],
+                last_prices=shared_market_state["prices"],
+                broker=active_broker,
+                is_shadow=False,
+            )
+            live_mem = EcosystemMemory.load(live_store)
+          if shadow_open > 0:
+            monitor_open_positions_fast(
+                store=shadow_store,
+                pairs=target_pairs,
+                last_regimes=shared_market_state["regimes"],
+                last_prices=shared_market_state["prices"],
+                broker=None,
+                is_shadow=True,
+            )
+            shadow_mem = EcosystemMemory.load(shadow_store)
+
+      cycle_num += 1
+
+    except Exception as exc:
+      if SHUTDOWN_EVENT.is_set():
+        break
+      live_store.publish_heartbeat(
+          liveness=True,
+          readiness=False,
+          cycle_stage="ERROR_RECOVERY",
+          max_expected_delay_sec=180,
+      )
+      print(f"[Worker Error] {exc} — retrying in 60s...", flush=True)
+      _interruptible_sleep(60)
+
+  _close_resources_safely(active_broker, live_store, shadow_store)
+  print("[Shutdown] main.py exited cleanly.", flush=True)
